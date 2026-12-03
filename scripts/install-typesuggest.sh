@@ -27,9 +27,19 @@ url="https://github.com/AbdulrahmanHR/omarchy-typesuggest/releases/download/v$ve
 target="$HOME/.local/bin/typesuggest"
 
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+service_file="$config_home/systemd/user/typesuggest.service"
 state_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/app-settings"
+owned_state_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/owned-files"
 qt_env_file="$config_home/environment.d/90-typesuggest.conf"
 ime_flag="--enable-wayland-ime"
+
+tmp=""
+had_service_file=false
+fcitx5_was_enabled=false
+fcitx5_was_active=false
+fcitx5_disabled_by_setup=false
+typesuggest_started=false
+qt_env_written=false
 
 run() {
   printf '%s$ %s%s\n' "$dim" "$*" "$reset"
@@ -87,7 +97,7 @@ done
 # Wayland input method when QT_IM_MODULE is unset or "wayland".
 qt_im_module="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^QT_IM_MODULE=//p' || true)"
 needs_qt_env=false
-if [[ -n $qt_im_module && $qt_im_module != wayland && ! -f $qt_env_file ]]; then
+if [[ -n $qt_im_module && $qt_im_module != wayland && ! -e $qt_env_file && ! -L $qt_env_file ]]; then
   needs_qt_env=true
 fi
 
@@ -122,14 +132,62 @@ add_ime_flag() {
   remember "$change $file"
 }
 
+# Records files created by TypeSuggest setup so uninstall only removes unmodified owned files
+record_owned_file() {
+  local kind=$1 path=$2 sha dir tmp_state
+  sha="$(sha256sum "$path" | cut -d' ' -f1)"
+  dir="$(dirname "$owned_state_file")"
+  mkdir -p "$dir"
+  tmp_state="$(mktemp "$dir/.owned-files.XXXXXX")"
+  if [[ -f $owned_state_file ]]; then
+    grep -v "^${kind} " "$owned_state_file" >"$tmp_state" || true
+  fi
+  printf '%s %s %s\n' "$kind" "$sha" "$path" >>"$tmp_state"
+  mv -f "$tmp_state" "$owned_state_file"
+}
+
 write_qt_env() {
+  if [[ -e $qt_env_file || -L $qt_env_file ]]; then
+    printf '%s%s: already exists; keeping existing file%s\n' "$dim" "$(tidy "$qt_env_file")" "$reset"
+    return 0
+  fi
   printf '%s%s: QT_IM_MODULE=wayland%s\n' "$dim" "$(tidy "$qt_env_file")" "$reset"
   mkdir -p "$(dirname "$qt_env_file")"
   cat >"$qt_env_file" <<'EOF'
 # Written by the TypeSuggest installer: Qt apps use the Wayland input method
-# (TypeSuggest) instead of Fcitx5. uninstall-typesuggest.sh deletes this file.
+# (TypeSuggest) instead of Fcitx5. uninstall-typesuggest.sh deletes this file if unchanged.
 QT_IM_MODULE=wayland
 EOF
+  record_owned_file "qt-env" "$qt_env_file"
+  qt_env_written=true
+}
+
+restore_fcitx5() {
+  if ! $fcitx5_disabled_by_setup; then
+    return 0
+  fi
+  fcitx5_disabled_by_setup=false
+  run systemctl --user disable --now typesuggest.service || true
+  if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
+    run rm -f "$service_file"
+    run systemctl --user daemon-reload || true
+  fi
+  if $fcitx5_was_enabled && $fcitx5_was_active; then
+    run systemctl --user enable --now omarchy-fcitx5.service || true
+  elif $fcitx5_was_enabled; then
+    run systemctl --user enable omarchy-fcitx5.service || true
+  elif $fcitx5_was_active; then
+    run systemctl --user start omarchy-fcitx5.service || true
+  fi
+}
+
+cleanup() {
+  if [[ -n $tmp ]]; then
+    rm -rf "$tmp"
+  fi
+  if $fcitx5_disabled_by_setup && ! $typesuggest_started; then
+    restore_fcitx5
+  fi
 }
 
 cat <<EOF
@@ -176,7 +234,7 @@ fi
 
 step "1/4 Downloading TypeSuggest $version"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+trap cleanup EXIT
 run curl -fL --proto '=https' --tlsv1.2 -o "$tmp/typesuggest" "$url" ||
   fail "The download failed. Nothing was changed."
 actual_sha="$(sha256sum "$tmp/typesuggest" | cut -d' ' -f1)"
@@ -186,23 +244,39 @@ echo "Checksum OK."
 run install -Dm755 "$tmp/typesuggest" "$target"
 
 step "2/4 Turning off Fcitx5"
-if systemctl --user is-enabled --quiet omarchy-fcitx5.service 2>/dev/null ||
-  systemctl --user is-active --quiet omarchy-fcitx5.service 2>/dev/null; then
+if systemctl --user is-enabled --quiet omarchy-fcitx5.service 2>/dev/null; then
+  fcitx5_was_enabled=true
+fi
+if systemctl --user is-active --quiet omarchy-fcitx5.service 2>/dev/null; then
+  fcitx5_was_active=true
+fi
+if $fcitx5_was_enabled && $fcitx5_was_active; then
   run systemctl --user disable --now omarchy-fcitx5.service
+  fcitx5_disabled_by_setup=true
+elif $fcitx5_was_enabled; then
+  run systemctl --user disable omarchy-fcitx5.service
+  fcitx5_disabled_by_setup=true
+elif $fcitx5_was_active; then
+  run systemctl --user stop omarchy-fcitx5.service
+  fcitx5_disabled_by_setup=true
 else
   echo "Fcitx5 is not running; nothing to turn off."
 fi
 
 step "3/4 Starting TypeSuggest"
-run "$target" --enable-autostart
-run systemctl --user restart typesuggest
-
-sleep 2
-if systemctl --user is-active --quiet typesuggest; then
-  printf '%sTypeSuggest is running.%s\n' "$green" "$reset"
-else
+[[ -e $service_file || -L $service_file ]] && had_service_file=true
+if ! run "$target" --enable-autostart ||
+  ! run systemctl --user restart typesuggest ||
+  ! { sleep 2 && systemctl --user is-active --quiet typesuggest; }; then
   printf '%sTypeSuggest is not running.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
   echo "If it says \"Input method unavailable\", another input method is still running."
+  restore_fcitx5
+  fail "TypeSuggest failed to start; restored previous Fcitx5 state."
+fi
+typesuggest_started=true
+printf '%sTypeSuggest is running.%s\n' "$green" "$reset"
+if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
+  record_owned_file "systemd-unit" "$service_file"
 fi
 
 step "4/4 Suggestions in browsers, Electron and Qt apps"
@@ -217,17 +291,19 @@ else
     done
     if $needs_qt_env; then
       write_qt_env
-      run systemctl --user daemon-reload
-      # Omarchy's autostart copies the session's QT_IM_MODULE=fcitx into systemd,
-      # which outranks environment.d until systemd's user manager restarts.
-      # Dropping that copy lets the next login use the new file.
-      run systemctl --user unset-environment QT_IM_MODULE
+      if $qt_env_written; then
+        run systemctl --user daemon-reload
+        # Omarchy's autostart copies the session's QT_IM_MODULE=fcitx into systemd,
+        # which outranks environment.d until systemd's user manager restarts.
+        # Dropping that copy lets the next login use the new file.
+        run systemctl --user unset-environment QT_IM_MODULE
+      fi
     fi
     echo
     if ((${#flags_files[@]})); then
       echo "Fully close and reopen browsers and Electron apps to pick up the flag."
     fi
-    if $needs_qt_env; then
+    if $qt_env_written; then
       echo "Log out and back in for Qt apps."
     fi
   else

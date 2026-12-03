@@ -33,22 +33,28 @@ fn service_unit_for(exe: &Path) -> String {
 }
 
 /// Make sure a `typesuggest.service` exists: the packaged one, or else a user unit in
-/// ~/.config/systemd/user (an existing user unit is never overwritten)
+/// ~/.config/systemd/user (an existing user unit or symlink is never overwritten)
 fn ensure_systemd_service(config_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
     let service_dir = config_dir.join("systemd").join("user");
     let service_file = service_dir.join("typesuggest.service");
-    if service_file.exists() || Path::new(PACKAGED_SERVICE_UNIT).exists() {
-        return Ok(if service_file.exists() {
-            service_file
-        } else {
-            PathBuf::from(PACKAGED_SERVICE_UNIT)
-        });
+    if service_file.symlink_metadata().is_ok() {
+        return Ok(service_file);
+    }
+    if Path::new(PACKAGED_SERVICE_UNIT).exists() {
+        return Ok(PathBuf::from(PACKAGED_SERVICE_UNIT));
     }
     std::fs::create_dir_all(&service_dir)?;
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .unwrap_or_else(|_| PathBuf::from("/usr/bin/typesuggest"));
-    std::fs::write(&service_file, service_unit_for(&exe))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&service_file)?;
+    file.write_all(service_unit_for(&exe).as_bytes())?;
+    file.sync_all()?;
     Ok(service_file)
 }
 
@@ -83,12 +89,7 @@ fn set_config_value(path: &Path, key: &str, value: &str) -> Result<String, Strin
 }
 
 fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let service_file = ensure_systemd_service(config_dir)?;
-    if let Ok(metadata) = std::fs::metadata(&service_file)
-        && metadata.len() == 0
-    {
-        std::fs::write(&service_file, DEFAULT_SERVICE_UNIT)?;
-    }
+    let _service_file = ensure_systemd_service(config_dir)?;
     let _ = std::process::Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status();
@@ -941,5 +942,47 @@ mod tests {
         let spaced = service_unit_for(Path::new("/opt/my apps/typesuggest"));
         assert!(spaced.contains("ExecStart=\"/opt/my apps/typesuggest\""));
         assert!(DEFAULT_SERVICE_UNIT.contains("\nExecStart=/usr/bin/typesuggest\n"));
+    }
+
+    #[test]
+    fn test_ensure_systemd_service_preserves_existing_file_and_symlink() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_preserve_{}", unique_id));
+        let service_dir = temp_dir.join("systemd").join("user");
+        std::fs::create_dir_all(&service_dir).unwrap();
+        let service_file = service_dir.join("typesuggest.service");
+
+        // Preexisting empty file must remain untouched
+        std::fs::write(&service_file, "").unwrap();
+        let resolved = ensure_systemd_service(&temp_dir).unwrap();
+        assert_eq!(resolved, service_file);
+        assert_eq!(std::fs::read_to_string(&service_file).unwrap(), "");
+
+        // Preexisting custom file must remain untouched
+        let custom = "[Unit]\nDescription=Custom unit\n";
+        std::fs::write(&service_file, custom).unwrap();
+        let resolved = ensure_systemd_service(&temp_dir).unwrap();
+        assert_eq!(resolved, service_file);
+        assert_eq!(std::fs::read_to_string(&service_file).unwrap(), custom);
+
+        // Preexisting broken symlink must remain untouched
+        std::fs::remove_file(&service_file).unwrap();
+        let missing_target = temp_dir.join("nonexistent-unit");
+        std::os::unix::fs::symlink(&missing_target, &service_file).unwrap();
+        let resolved = ensure_systemd_service(&temp_dir).unwrap();
+        assert_eq!(resolved, service_file);
+        assert!(
+            service_file
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing_target.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

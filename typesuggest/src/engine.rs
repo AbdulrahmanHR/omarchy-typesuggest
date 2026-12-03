@@ -1,8 +1,9 @@
 use crate::config::{BarPosition, Config, ConfigSource, NumberSelect};
 use crate::dict::{Dictionary, write_user_bigrams_file};
 use crate::security::{
-    get_hyprland_active_window, get_hyprland_max_monitor_extent, has_sensitive_descendant,
-    is_sensitive_window, is_session_locked, terminal_foreground,
+    HyprlandWindow, SessionLockState, get_hyprland_active_window,
+    get_hyprland_max_monitor_extent, has_sensitive_descendant, is_sensitive_window,
+    session_lock_state, terminal_foreground,
 };
 use crate::shm::{BUFFER_SCALE, draw_pixmap_to_surface, hide_surface};
 use crate::state::{InputMode, KeyAction, StateMachine, is_modifier_keysym, number_key_index};
@@ -219,6 +220,8 @@ pub struct Engine {
     pub swallowed_keys: std::collections::HashSet<u32>,
     pub is_sensitive: bool,
     pub is_sensitive_wayland: bool,
+    pub has_wayland_content_type: bool,
+    pub lock_state_uncertain: bool,
     pub terminal_sudo_pending: bool,
     pub terminal_sudo_started: Option<std::time::Instant>,
     pub active_window_pid: Option<u32>,
@@ -312,6 +315,8 @@ impl Engine {
             swallowed_keys: std::collections::HashSet::new(),
             is_sensitive: false,
             is_sensitive_wayland: false,
+            has_wayland_content_type: false,
+            lock_state_uncertain: false,
             terminal_sudo_pending: false,
             terminal_sudo_started: None,
             active_window_pid: None,
@@ -420,7 +425,37 @@ impl Engine {
         }
     }
 
+    pub fn can_learn(&self) -> bool {
+        self.dict.is_learning_enabled() && !self.is_sensitive && !self.lock_state_uncertain
+    }
+
     pub fn refresh_sensitivity(&mut self) -> bool {
+        self.refresh_sensitivity_with_queries(
+            session_lock_state,
+            get_hyprland_active_window,
+            has_sensitive_descendant,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn refresh_sensitivity_with(
+        &mut self,
+        lock_state: SessionLockState,
+        active_window: Option<HyprlandWindow>,
+    ) -> bool {
+        self.refresh_sensitivity_with_queries(
+            || lock_state,
+            || active_window.clone(),
+            |_| false,
+        )
+    }
+
+    fn refresh_sensitivity_with_queries(
+        &mut self,
+        query_lock_state: impl FnOnce() -> SessionLockState,
+        query_active_window: impl FnOnce() -> Option<HyprlandWindow>,
+        query_sensitive_descendant: impl FnOnce(u32) -> bool,
+    ) -> bool {
         // 1. Wayland ContentType (GUI passwords, PINs, hidden text)
         if self.is_sensitive_wayland {
             self.set_sensitive(true);
@@ -446,13 +481,28 @@ impl Engine {
         if now.duration_since(self.last_window_check) >= std::time::Duration::from_millis(40) {
             self.last_window_check = now;
 
-            // Lock screen password field: it has no window and asks for no password content type
-            if is_session_locked() {
-                self.set_sensitive(true);
-                return true;
+            // Lock screen password field: it has no window and asks for no password content type.
+            // If lock data is missing or unrecognized, fail closed when no Wayland ContentType
+            // hint is available and preserve any active suppression.
+            match query_lock_state() {
+                SessionLockState::Locked => {
+                    self.lock_state_uncertain = false;
+                    self.set_sensitive(true);
+                    return true;
+                }
+                SessionLockState::Unknown => {
+                    self.lock_state_uncertain = true;
+                    if self.is_sensitive || !self.has_wayland_content_type {
+                        self.set_sensitive(true);
+                        return true;
+                    }
+                }
+                SessionLockState::Unlocked => {
+                    self.lock_state_uncertain = false;
+                }
             }
 
-            if let Some(win) = get_hyprland_active_window() {
+            if let Some(win) = query_active_window() {
                 self.active_window_pid = Some(win.pid);
                 // Focus can move between windows without a new activation
                 self.set_app_disabled(self.config.is_disabled_app(&win.class));
@@ -469,17 +519,22 @@ impl Engine {
                 }
 
                 // Layer 1: Descendant process tree check
-                if has_sensitive_descendant(win.pid) {
+                if query_sensitive_descendant(win.pid) {
                     self.set_sensitive(true);
                     return true;
                 }
             } else if let Some(pid) = self.active_window_pid
-                && has_sensitive_descendant(pid)
+                && query_sensitive_descendant(pid)
             {
                 self.set_sensitive(true);
                 return true;
             }
         } else if self.is_sensitive {
+            return true;
+        }
+
+        if self.lock_state_uncertain && !self.has_wayland_content_type {
+            self.set_sensitive(true);
             return true;
         }
 
@@ -754,7 +809,7 @@ impl Engine {
 
         // 3. Learn the phrase (dictionary words only) and save it in the
         // background, after the text is on its way
-        if self.dict.is_learning_enabled()
+        if self.can_learn()
             && let Some(pw) = &prev_word
         {
             self.dict.record_user_bigram(pw, &chosen_word);
@@ -1307,6 +1362,10 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for Engine {
                 state.surrounding = None;
                 state.pending_secret = None;
                 state.pending_surrounding = None;
+                state.has_wayland_content_type = false;
+                state.last_window_check = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
                 state.held_key = None;
                 state.repeat_deadline = None;
                 state.awaiting_caret_rect = false;
@@ -1340,6 +1399,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for Engine {
                 state.cursor_rect = None;
                 state.pending_secret = None;
                 state.awaiting_caret_rect = false;
+                state.has_wayland_content_type = false;
                 state.is_sensitive_wayland = false;
                 state.terminal_sudo_pending = false;
                 state.terminal_sudo_started = None;
@@ -1369,6 +1429,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for Engine {
 
                 // The update is complete: whether the field is secret first, then its text
                 if let Some(secret) = state.pending_secret.take() {
+                    state.has_wayland_content_type = true;
                     state.is_sensitive_wayland = secret;
                     state.refresh_sensitivity();
                 }
@@ -1614,7 +1675,10 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                             // stays sensitive; only the terminal prompt tracking ends.
                             state.terminal_sudo_pending = false;
                             state.terminal_sudo_started = None;
-                            state.set_sensitive(state.is_sensitive_wayland);
+                            state.last_window_check = std::time::Instant::now()
+                                .checked_sub(std::time::Duration::from_secs(1))
+                                .unwrap_or_else(std::time::Instant::now);
+                            state.refresh_sensitivity();
                         }
 
                         forward!();
@@ -1936,5 +2000,73 @@ mod tests {
         assert!(is_modifier_keysym(0xfe03)); // ISO_Level3_Shift (AltGr)
         assert!(!is_modifier_keysym(0xff08)); // BackSpace
         assert!(!is_modifier_keysym(0x0061)); // a
+    }
+
+    #[test]
+    fn test_unknown_lock_state_suppresses_without_wayland_hint_and_disables_learning() {
+        let mut engine = Engine::new(Dictionary::new()).expect("Engine init failed");
+        engine.has_wayland_content_type = false;
+
+        assert!(engine.refresh_sensitivity_with(SessionLockState::Unknown, None));
+        assert!(engine.is_sensitive);
+        assert!(engine.lock_state_uncertain);
+        assert!(!engine.can_learn());
+    }
+
+    #[test]
+    fn test_unknown_lock_state_preserves_active_suppression_even_with_wayland_hint() {
+        let mut engine = Engine::new(Dictionary::new()).expect("Engine init failed");
+        engine.set_sensitive(true);
+        engine.has_wayland_content_type = true;
+
+        let normal_win = Some(HyprlandWindow {
+            pid: 999_999,
+            class: "foot".to_string(),
+            title: "foot".to_string(),
+        });
+        assert!(engine.refresh_sensitivity_with(SessionLockState::Unknown, normal_win));
+        assert!(engine.is_sensitive);
+        assert!(engine.lock_state_uncertain);
+        assert!(!engine.can_learn());
+    }
+
+    #[test]
+    fn test_unknown_lock_state_with_wayland_hint_still_disables_learning() {
+        let mut engine = Engine::new(Dictionary::new()).expect("Engine init failed");
+        engine.has_wayland_content_type = true;
+
+        let normal_win = Some(HyprlandWindow {
+            pid: 999_999,
+            class: "chromium".to_string(),
+            title: "New Tab".to_string(),
+        });
+        assert!(!engine.refresh_sensitivity_with(SessionLockState::Unknown, normal_win));
+        assert!(!engine.is_sensitive);
+        assert!(engine.lock_state_uncertain);
+        assert!(!engine.can_learn());
+    }
+
+    #[test]
+    fn test_unlocked_lock_state_clears_uncertain_flag_and_resumes_learning() {
+        let mut engine = Engine::new(Dictionary::new()).expect("Engine init failed");
+        engine.has_wayland_content_type = false;
+        assert!(engine.refresh_sensitivity_with(SessionLockState::Unknown, None));
+        assert!(engine.is_sensitive);
+        assert!(engine.lock_state_uncertain);
+        assert!(!engine.can_learn());
+
+        // Advance past the 40ms rate limit
+        engine.last_window_check = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        let normal_win = Some(HyprlandWindow {
+            pid: 999_999,
+            class: "chromium".to_string(),
+            title: "New Tab".to_string(),
+        });
+        assert!(!engine.refresh_sensitivity_with(SessionLockState::Unlocked, normal_win));
+        assert!(!engine.is_sensitive);
+        assert!(!engine.lock_state_uncertain);
+        assert!(engine.can_learn());
     }
 }

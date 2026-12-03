@@ -136,23 +136,83 @@ pub fn get_hyprland_active_window() -> Option<HyprlandWindow> {
     Some(HyprlandWindow { pid, class, title })
 }
 
+/// Outcome of checking Hyprland's `j/monitors` reply for an active session lock
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLockState {
+    Locked,
+    Unlocked,
+    Unknown,
+}
+
+/// Check whether the session is locked, unlocked, or uncertain (e.g. IPC error, timeout, or
+/// missing/unrecognized `solitaryBlockedBy` data)
+pub fn session_lock_state() -> SessionLockState {
+    match hyprland_request_within(b"j/monitors", Duration::from_millis(15), 65536) {
+        Some(text) => parse_monitors_lock_state(&text),
+        None => SessionLockState::Unknown,
+    }
+}
+
 /// Whether the session is locked (an ext-session-lock is held, as by Omarchy's lock screen).
 /// Lock screens have no window, so the active window still names whatever was focused before.
 pub fn is_session_locked() -> bool {
-    hyprland_request(b"j/monitors").is_some_and(|text| monitors_show_lock(&text))
+    session_lock_state() == SessionLockState::Locked
 }
 
-/// See [`is_session_locked`]; `text` is Hyprland's `j/monitors` reply. Hyprland reports no lock
+/// See [`session_lock_state`]; `text` is Hyprland's `j/monitors` reply. Hyprland reports no lock
 /// state directly, but a held session lock is one of the reasons it lists in a monitor's
 /// `solitaryBlockedBy`: "LOCK".
-pub fn monitors_show_lock(text: &str) -> bool {
+pub fn parse_monitors_lock_state(text: &str) -> SessionLockState {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return SessionLockState::Unknown;
+    }
+
     let needle = "\"solitaryBlockedBy\":";
-    text.match_indices(needle).any(|(i, _)| {
-        let rest = text[i + needle.len()..].trim_start();
-        rest.strip_prefix('[')
-            .and_then(|list| list.split(']').next())
-            .is_some_and(|list| list.split(',').any(|r| r.trim() == "\"LOCK\""))
-    })
+    let mut saw_valid = false;
+    for (i, _) in trimmed.match_indices(needle) {
+        let rest = trimmed[i + needle.len()..].trim_start();
+        if let Some(after_null) = rest.strip_prefix("null") {
+            if after_null
+                .chars()
+                .next()
+                .is_some_and(|c| c != ',' && c != '}' && c != ']' && !c.is_whitespace())
+            {
+                return SessionLockState::Unknown;
+            }
+            saw_valid = true;
+        } else if let Some(after_bracket) = rest.strip_prefix('[') {
+            let Some(end) = after_bracket.find(']') else {
+                return SessionLockState::Unknown;
+            };
+            let inner = after_bracket[..end].trim();
+            if !inner.is_empty() {
+                for elem in inner.split(',') {
+                    let elem = elem.trim();
+                    if elem.len() < 2 || !elem.starts_with('"') || !elem.ends_with('"') {
+                        return SessionLockState::Unknown;
+                    }
+                    if elem == "\"LOCK\"" {
+                        return SessionLockState::Locked;
+                    }
+                }
+            }
+            saw_valid = true;
+        } else {
+            return SessionLockState::Unknown;
+        }
+    }
+
+    if saw_valid {
+        SessionLockState::Unlocked
+    } else {
+        SessionLockState::Unknown
+    }
+}
+
+/// See [`is_session_locked`]; `text` is Hyprland's `j/monitors` reply.
+pub fn monitors_show_lock(text: &str) -> bool {
+    parse_monitors_lock_state(text) == SessionLockState::Locked
 }
 
 /// The tallest logical monitor height (rotation taken into account), from Hyprland's monitor list
@@ -473,6 +533,59 @@ mod tests {
         assert!(monitors_show_lock(locked));
         assert!(!monitors_show_lock(r#"[{"solitaryBlockedBy": "LOCK"}]"#));
         assert!(!monitors_show_lock(""));
+    }
+
+    #[test]
+    fn test_parse_monitors_lock_state() {
+        let unlocked = r#"[{"id": 0, "name": "eDP-1", "description": "LOCK display",
+            "solitaryBlockedBy": ["WINDOWED", "CANDIDATE"], "activelyTearing": false}]"#;
+        let locked = r#"[{"id": 0, "name": "eDP-1", "solitaryBlockedBy": ["WINDOWED"]},
+            {"id": 1, "name": "HDMI-A-1", "solitaryBlockedBy": [ "LOCK", "CANDIDATE" ]}]"#;
+
+        assert_eq!(parse_monitors_lock_state(unlocked), SessionLockState::Unlocked);
+        assert_eq!(parse_monitors_lock_state(locked), SessionLockState::Locked);
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"id": 0, "solitaryBlockedBy": null}]"#),
+            SessionLockState::Unlocked
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"id": 0, "solitaryBlockedBy": []}]"#),
+            SessionLockState::Unlocked
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"id": 0, "name": "eDP-1"}]"#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(parse_monitors_lock_state(""), SessionLockState::Unknown);
+        assert_eq!(parse_monitors_lock_state("[]"), SessionLockState::Unknown);
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"id": 0, "solitaryBlockedBy": ["WINDOWED""#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": "LOCK"}]"#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": [LOCK]}]"#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": ["WINDOWED", 123]}]"#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": ["WINDOWED", ]}]"#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": nullfoo}]"#),
+            SessionLockState::Unknown
+        );
+        assert_eq!(
+            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": null}, {"solitaryBlockedBy": "LOCK"}]"#),
+            SessionLockState::Unknown
+        );
     }
 
     #[test]
