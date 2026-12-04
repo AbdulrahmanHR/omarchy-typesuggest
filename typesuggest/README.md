@@ -116,6 +116,10 @@ typesuggest
 ```
 
 ### Uninstall
+If you installed it by hand as above, remove it by hand. The Omarchy plugin's
+`uninstall-typesuggest.sh` deletes only a program and unit its own setup recorded,
+so it keeps a copy you installed yourself (and a `typesuggest.service` you wrote,
+together with the program that unit runs) and tells you what to remove.
 ```bash
 typesuggest --disable-autostart
 systemctl --user stop typesuggest

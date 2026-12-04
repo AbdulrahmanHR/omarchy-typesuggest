@@ -55,6 +55,8 @@ typesuggest_restarted=false
 binary_restored=false
 binary_restore_failed=false
 installed_binary_sha=""
+prev_binary_record=""
+binary_record_changed=false
 service_ops=()
 packaged_unit="/usr/lib/systemd/user/typesuggest.service"
 
@@ -242,6 +244,20 @@ drop_owned_record() {
   set_owned_record "$1" "" ""
 }
 
+# Puts the ownership record of the program back as it was before this run (or drops it if
+# there was none), once the program itself is back
+restore_binary_record() {
+  local kind sha path
+  $binary_record_changed || return 0
+  binary_record_changed=false
+  if [[ -n $prev_binary_record ]]; then
+    IFS=' ' read -r kind sha path <<<"$prev_binary_record"
+    set_owned_record binary "$sha" "$path"
+  else
+    drop_owned_record binary
+  fi
+}
+
 write_qt_env() {
   local tmp_env
   if [[ -e $qt_env_file || -L $qt_env_file ]]; then
@@ -286,6 +302,9 @@ install_binary() {
     fail "$target is a directory. Nothing was changed."
   fi
   mkdir -p "$target_dir"
+  if [[ -f $owned_state_file ]]; then
+    prev_binary_record="$(grep '^binary ' "$owned_state_file" || true)"
+  fi
   if [[ -e $target || -L $target ]]; then
     had_binary=true
     binary_backup_dir="$(mktemp -d "$target_dir/.typesuggest-backup.XXXXXX")" ||
@@ -298,6 +317,13 @@ install_binary() {
   run install -m755 "$tmp/typesuggest" "$binary_new_tmp" ||
     fail "Could not install the program. Nothing was changed."
   installed_binary_sha="$(sha256sum -- "$binary_new_tmp" | cut -d' ' -f1)"
+  # Recorded as pending before the program is published, so that uninstall removes the
+  # program only if setup put it there and it is still exactly that file
+  binary_record_changed=true
+  if ! mark_owned_pending "binary" "$target" "$installed_binary_sha"; then
+    restore_binary_record || true
+    fail "Could not record the program in $(tidy "$owned_state_file"). Nothing was changed."
+  fi
   binary_rollback_armed=true
   binary_replaced=true
   if ! run mv -f -- "$binary_new_tmp" "$target"; then
@@ -309,6 +335,13 @@ install_binary() {
     fi
   fi
   binary_new_tmp=""
+  if ! record_owned_file "binary" "$target"; then
+    if restore_binary; then
+      fail "Could not record the program; restored the previous one."
+    else
+      fail "Could not record the program, and restoring the previous one failed (see errors above)."
+    fi
+  fi
 }
 
 # Puts the previous program back (or removes the new one if there was none). It
@@ -340,6 +373,7 @@ restore_binary() {
   fi
   if $ok; then
     binary_restored=true
+    restore_binary_record || printf '%sCould not restore the ownership record of %s%s\n' "$red" "$target" "$reset" >&2
     [[ -z $binary_backup_dir ]] || rm -rf -- "$binary_backup_dir" || true
   else
     printf '\n%sWarning: failed to restore the previous TypeSuggest program.%s\n' "$red" "$reset" >&2

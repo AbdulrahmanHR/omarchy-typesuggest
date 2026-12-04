@@ -186,9 +186,14 @@ omarchy plugin remove io.github.abdulrahmanhr.typesuggest
 Remove TypeSuggest itself with
 [`scripts/uninstall-typesuggest.sh`](scripts/uninstall-typesuggest.sh) (run it
 from the plugin folder, `~/.config/omarchy/plugins/io.github.abdulrahmanhr.typesuggest/`
-before removing the plugin). It stops the service, deletes the program, undoes
-the app settings from step 4, and asks before turning Fcitx5 back on and before
-deleting your settings and learned phrases. By hand:
+before removing the plugin). It removes only what setup installed: the program
+and the service unit are deleted only if setup recorded them and they are still
+exactly the files it wrote, and a `typesuggest.service` of your own (or any
+drop-in) is left untouched and keeps the program it runs. A program you
+installed yourself, even at `~/.local/bin/typesuggest`, is kept, and the script
+prints the `rm` line for it. It also undoes the app settings from step 4, and
+asks before turning Fcitx5 back on and before deleting your settings and learned
+phrases. By hand:
 
 ```bash
 systemctl --user disable --now typesuggest

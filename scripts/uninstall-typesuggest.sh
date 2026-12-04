@@ -10,6 +10,9 @@
 # that is unchanged, with no drop-ins). This is checked again immediately
 # before every service change. A unit of your own is left exactly as it is,
 # running or not; the rest of TypeSuggest is still removed.
+#
+# The program in ~/.local/bin is deleted only if setup recorded it and it is still
+# exactly that file, and not while a typesuggest.service that is still there runs it.
 
 set -uo pipefail
 
@@ -310,9 +313,63 @@ else
   unit_status=$?
   ((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
 fi
-run rm -f -- "$target"
+
+# Programs typesuggest.service runs, one per line, with %h and symlinks resolved: the
+# effective ExecStart from systemd, and the ExecStart lines of its unit file
+unit_exec_programs() {
+  local out line frag key val file exec
+  out="$(systemctl --user show -p ExecStart -p FragmentPath -- typesuggest.service 2>/dev/null)" || return 0
+  frag=""
+  while IFS= read -r line; do
+    case $line in
+      ExecStart=*)
+        exec="${line#*path=}"
+        [[ $exec != "$line" ]] && printf '%s\n' "${exec%% *}"
+        ;;
+      FragmentPath=*) frag=${line#FragmentPath=} ;;
+    esac
+  done <<<"$out"
+  for file in "$frag" "$service_file"; do
+    [[ -n $file && -f $file ]] || continue
+    while IFS== read -r key val; do
+      [[ $key == ExecStart ]] || continue
+      while [[ $val == [-@+!:]* || $val == [[:space:]]* ]]; do val=${val:1}; done # modifiers such as - or @
+      val="${val//%h/$HOME}"
+      val="${val//\$HOME/$HOME}"
+      exec="${val%%[[:space:]]*}"
+      exec="${exec//\"/}"
+      [[ -z $exec ]] || printf '%s\n' "$exec"
+    done <"$file"
+  done
+}
+
+# Succeeds if typesuggest.service, as it stands, runs the program at $target
+unit_runs_target() {
+  local want have cand
+  want="$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")"
+  while IFS= read -r cand; do
+    [[ -n $cand ]] || continue
+    [[ $cand == "$target" ]] && return 0
+    have="$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")"
+    [[ $have == "$want" ]] && return 0
+  done < <(unit_exec_programs)
+  return 1
+}
+
+# The program goes only if setup installed it (recorded, and still exactly that file),
+# and not while a typesuggest.service that is still there runs it
+if [[ -e $target || -L $target ]] && { $unit_kept || [[ -e $service_file || -L $service_file ]]; } && unit_runs_target; then
+  printf 'Keeping %s (typesuggest.service still runs it).\n' "$target"
+else
+  remove_owned_file "binary" "$target"
+  program_status=$?
+  ((program_status == 2)) || resolved_owned+=("binary $target")
+  if ((program_status == 1)) && [[ -e $target || -L $target ]]; then
+    printf 'If you installed it yourself, remove it yourself when you no longer need it: rm %s\n' "$target"
+  fi
+fi
 if $unit_kept; then
-  printf 'The program %s is removed; if your own typesuggest.service runs it, that service can no longer start.\n' "$(tidy "$target")"
+  printf 'Your own typesuggest.service is untouched.\n'
 fi
 
 # Undo the installer's step 4, and only what it changed. A record stays until
