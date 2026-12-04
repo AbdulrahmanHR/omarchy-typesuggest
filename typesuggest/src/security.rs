@@ -542,7 +542,10 @@ mod tests {
         let locked = r#"[{"id": 0, "name": "eDP-1", "solitaryBlockedBy": ["WINDOWED"]},
             {"id": 1, "name": "HDMI-A-1", "solitaryBlockedBy": [ "LOCK", "CANDIDATE" ]}]"#;
 
-        assert_eq!(parse_monitors_lock_state(unlocked), SessionLockState::Unlocked);
+        assert_eq!(
+            parse_monitors_lock_state(unlocked),
+            SessionLockState::Unlocked
+        );
         assert_eq!(parse_monitors_lock_state(locked), SessionLockState::Locked);
         assert_eq!(
             parse_monitors_lock_state(r#"[{"id": 0, "solitaryBlockedBy": null}]"#),
@@ -583,7 +586,9 @@ mod tests {
             SessionLockState::Unknown
         );
         assert_eq!(
-            parse_monitors_lock_state(r#"[{"solitaryBlockedBy": null}, {"solitaryBlockedBy": "LOCK"}]"#),
+            parse_monitors_lock_state(
+                r#"[{"solitaryBlockedBy": null}, {"solitaryBlockedBy": "LOCK"}]"#
+            ),
             SessionLockState::Unknown
         );
     }

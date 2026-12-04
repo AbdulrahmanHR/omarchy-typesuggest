@@ -35,9 +35,11 @@ ime_flag="--enable-wayland-ime"
 
 tmp=""
 had_service_file=false
+typesuggest_was_enabled=false
+typesuggest_was_active=false
 fcitx5_was_enabled=false
 fcitx5_was_active=false
-fcitx5_disabled_by_setup=false
+rollback_armed=false
 typesuggest_started=false
 qt_env_written=false
 
@@ -162,31 +164,108 @@ EOF
   qt_env_written=true
 }
 
-restore_fcitx5() {
-  if ! $fcitx5_disabled_by_setup; then
+restore_services() {
+  if ! $rollback_armed; then
     return 0
   fi
-  fcitx5_disabled_by_setup=false
-  run systemctl --user disable --now typesuggest.service || true
-  if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
-    run rm -f "$service_file"
-    run systemctl --user daemon-reload || true
+  rollback_armed=false
+
+  local restore_failures=()
+  local ts_now_enabled=false ts_now_active=false
+  local fc_now_enabled=false fc_now_active=false
+
+  if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null; then
+    ts_now_enabled=true
   fi
+  if systemctl --user is-active --quiet typesuggest.service 2>/dev/null; then
+    ts_now_active=true
+  fi
+
+  # Restore typesuggest.service first so a non-previously-active unit releases the IME seat before Fcitx5 restarts.
+  if ! $typesuggest_was_enabled && ! $typesuggest_was_active; then
+    if $ts_now_enabled && $ts_now_active; then
+      run systemctl --user disable --now typesuggest.service || restore_failures+=("disable/stop typesuggest.service")
+    elif $ts_now_enabled; then
+      run systemctl --user disable typesuggest.service || restore_failures+=("disable typesuggest.service")
+    elif $ts_now_active; then
+      run systemctl --user stop typesuggest.service || restore_failures+=("stop typesuggest.service")
+    fi
+    if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
+      run rm -f "$service_file" || restore_failures+=("remove created $service_file")
+      run systemctl --user daemon-reload || restore_failures+=("systemctl --user daemon-reload")
+    fi
+  elif $typesuggest_was_enabled && ! $typesuggest_was_active; then
+    if ! $ts_now_enabled; then
+      run systemctl --user enable typesuggest.service || restore_failures+=("re-enable typesuggest.service")
+    fi
+    if $ts_now_active; then
+      run systemctl --user stop typesuggest.service || restore_failures+=("stop typesuggest.service")
+    fi
+  elif ! $typesuggest_was_enabled && $typesuggest_was_active; then
+    if $ts_now_enabled; then
+      run systemctl --user disable typesuggest.service || restore_failures+=("disable typesuggest.service")
+    fi
+    if ! $ts_now_active; then
+      run systemctl --user start typesuggest.service || restore_failures+=("restart preexisting typesuggest.service")
+    fi
+  else
+    if ! $ts_now_enabled && ! $ts_now_active; then
+      run systemctl --user enable --now typesuggest.service || restore_failures+=("re-enable and start preexisting typesuggest.service")
+    elif ! $ts_now_enabled; then
+      run systemctl --user enable typesuggest.service || restore_failures+=("re-enable preexisting typesuggest.service")
+    elif ! $ts_now_active; then
+      run systemctl --user start typesuggest.service || restore_failures+=("start preexisting typesuggest.service")
+    fi
+  fi
+
+  if systemctl --user is-enabled --quiet omarchy-fcitx5.service 2>/dev/null; then
+    fc_now_enabled=true
+  fi
+  if systemctl --user is-active --quiet omarchy-fcitx5.service 2>/dev/null; then
+    fc_now_active=true
+  fi
+
   if $fcitx5_was_enabled && $fcitx5_was_active; then
-    run systemctl --user enable --now omarchy-fcitx5.service || true
-  elif $fcitx5_was_enabled; then
-    run systemctl --user enable omarchy-fcitx5.service || true
-  elif $fcitx5_was_active; then
-    run systemctl --user start omarchy-fcitx5.service || true
+    if ! $fc_now_enabled && ! $fc_now_active; then
+      run systemctl --user enable --now omarchy-fcitx5.service || restore_failures+=("enable and start omarchy-fcitx5.service")
+    elif ! $fc_now_enabled; then
+      run systemctl --user enable omarchy-fcitx5.service || restore_failures+=("enable omarchy-fcitx5.service")
+    elif ! $fc_now_active; then
+      run systemctl --user start omarchy-fcitx5.service || restore_failures+=("start omarchy-fcitx5.service")
+    fi
+  elif $fcitx5_was_enabled && ! $fcitx5_was_active; then
+    if ! $fc_now_enabled; then
+      run systemctl --user enable omarchy-fcitx5.service || restore_failures+=("enable omarchy-fcitx5.service")
+    fi
+    if $fc_now_active; then
+      run systemctl --user stop omarchy-fcitx5.service || restore_failures+=("stop omarchy-fcitx5.service")
+    fi
+  elif ! $fcitx5_was_enabled && $fcitx5_was_active; then
+    if $fc_now_enabled; then
+      run systemctl --user disable omarchy-fcitx5.service || restore_failures+=("disable omarchy-fcitx5.service")
+    fi
+    if ! $fc_now_active; then
+      run systemctl --user start omarchy-fcitx5.service || restore_failures+=("start omarchy-fcitx5.service")
+    fi
   fi
+
+  if ((${#restore_failures[@]})); then
+    local item
+    printf '\n%sWarning: failed to restore previous service state:%s\n' "$red" "$reset" >&2
+    for item in "${restore_failures[@]}"; do
+      printf '  %s- %s%s\n' "$red" "$item" "$reset" >&2
+    done
+    return 1
+  fi
+  return 0
 }
 
 cleanup() {
   if [[ -n $tmp ]]; then
     rm -rf "$tmp"
   fi
-  if $fcitx5_disabled_by_setup && ! $typesuggest_started; then
-    restore_fcitx5
+  if $rollback_armed && ! $typesuggest_started; then
+    restore_services || true
   fi
 }
 
@@ -244,35 +323,51 @@ echo "Checksum OK."
 run install -Dm755 "$tmp/typesuggest" "$target"
 
 step "2/4 Turning off Fcitx5"
+[[ -e $service_file || -L $service_file ]] && had_service_file=true
+if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null; then
+  typesuggest_was_enabled=true
+fi
+if systemctl --user is-active --quiet typesuggest.service 2>/dev/null; then
+  typesuggest_was_active=true
+fi
 if systemctl --user is-enabled --quiet omarchy-fcitx5.service 2>/dev/null; then
   fcitx5_was_enabled=true
 fi
 if systemctl --user is-active --quiet omarchy-fcitx5.service 2>/dev/null; then
   fcitx5_was_active=true
 fi
+rollback_armed=true
+fcitx5_stop_ok=true
 if $fcitx5_was_enabled && $fcitx5_was_active; then
-  run systemctl --user disable --now omarchy-fcitx5.service
-  fcitx5_disabled_by_setup=true
+  run systemctl --user disable --now omarchy-fcitx5.service || fcitx5_stop_ok=false
 elif $fcitx5_was_enabled; then
-  run systemctl --user disable omarchy-fcitx5.service
-  fcitx5_disabled_by_setup=true
+  run systemctl --user disable omarchy-fcitx5.service || fcitx5_stop_ok=false
 elif $fcitx5_was_active; then
-  run systemctl --user stop omarchy-fcitx5.service
-  fcitx5_disabled_by_setup=true
+  run systemctl --user stop omarchy-fcitx5.service || fcitx5_stop_ok=false
 else
   echo "Fcitx5 is not running; nothing to turn off."
 fi
+if ! $fcitx5_stop_ok; then
+  if restore_services; then
+    fail "Failed to turn off Fcitx5; restored previous service state."
+  else
+    fail "Failed to turn off Fcitx5, and restoring previous service state failed (see errors above)."
+  fi
+fi
 
 step "3/4 Starting TypeSuggest"
-[[ -e $service_file || -L $service_file ]] && had_service_file=true
 if ! run "$target" --enable-autostart ||
   ! run systemctl --user restart typesuggest ||
   ! { sleep 2 && systemctl --user is-active --quiet typesuggest; }; then
   printf '%sTypeSuggest is not running.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
   echo "If it says \"Input method unavailable\", another input method is still running."
-  restore_fcitx5
-  fail "TypeSuggest failed to start; restored previous Fcitx5 state."
+  if restore_services; then
+    fail "TypeSuggest failed to start; restored previous service state."
+  else
+    fail "TypeSuggest failed to start, and restoring previous service state failed (see errors above)."
+  fi
 fi
+rollback_armed=false
 typesuggest_started=true
 printf '%sTypeSuggest is running.%s\n' "$green" "$reset"
 if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then

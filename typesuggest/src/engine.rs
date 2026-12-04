@@ -1,9 +1,8 @@
 use crate::config::{BarPosition, Config, ConfigSource, NumberSelect};
 use crate::dict::{Dictionary, write_user_bigrams_file};
 use crate::security::{
-    HyprlandWindow, SessionLockState, get_hyprland_active_window,
-    get_hyprland_max_monitor_extent, has_sensitive_descendant, is_sensitive_window,
-    session_lock_state, terminal_foreground,
+    HyprlandWindow, SessionLockState, get_hyprland_active_window, get_hyprland_max_monitor_extent,
+    has_sensitive_descendant, is_sensitive_window, session_lock_state, terminal_foreground,
 };
 use crate::shm::{BUFFER_SCALE, draw_pixmap_to_surface, hide_surface};
 use crate::state::{InputMode, KeyAction, StateMachine, is_modifier_keysym, number_key_index};
@@ -443,11 +442,7 @@ impl Engine {
         lock_state: SessionLockState,
         active_window: Option<HyprlandWindow>,
     ) -> bool {
-        self.refresh_sensitivity_with_queries(
-            || lock_state,
-            || active_window.clone(),
-            |_| false,
-        )
+        self.refresh_sensitivity_with_queries(|| lock_state, || active_window.clone(), |_| false)
     }
 
     fn refresh_sensitivity_with_queries(
