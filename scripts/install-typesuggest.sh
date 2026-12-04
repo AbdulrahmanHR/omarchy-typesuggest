@@ -54,6 +54,8 @@ binary_rollback_armed=false
 typesuggest_restarted=false
 binary_restored=false
 binary_restore_failed=false
+installed_binary_sha=""
+binary_replaced=false
 
 run() {
   printf '%s$ %s%s\n' "$dim" "$*" "$reset"
@@ -268,6 +270,30 @@ record_owned_file() {
   set_owned_record "$kind" "$(sha256sum "$path" | cut -d' ' -f1)" "$path"
 }
 
+# Succeeds only if setup recorded this file (final record, or pending:<sha>) and its
+# current content has exactly the recorded SHA-256. Rollback removes a file only then:
+# a file that merely appeared where the snapshot found none may be the user's.
+owned_file_is_ours() {
+  local kind=$1 path=$2 line rec_kind rec_sha rec_path
+  [[ -f $path && ! -L $path && -f $owned_state_file ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    IFS=' ' read -r rec_kind rec_sha rec_path <<<"$line"
+    if [[ $rec_kind == "$kind" && $rec_path == "$path" ]]; then
+      rec_sha=${rec_sha#pending:}
+      [[ $rec_sha =~ ^[0-9a-f]{64}$ ]] || return 1
+      [[ "$(sha256sum -- "$path" | cut -d' ' -f1)" == "$rec_sha" ]]
+      return
+    fi
+  done <"$owned_state_file"
+  return 1
+}
+
+# Succeeds if $target is the regular file this run installed (same SHA-256)
+target_is_ours() {
+  [[ -f $target && ! -L $target && -n $installed_binary_sha ]] || return 1
+  [[ "$(sha256sum -- "$target" | cut -d' ' -f1)" == "$installed_binary_sha" ]]
+}
+
 drop_owned_record() {
   set_owned_record "$1" "" ""
 }
@@ -327,8 +353,11 @@ install_binary() {
     fail "Could not create a temporary file in $target_dir. Nothing was changed."
   run install -m755 "$tmp/typesuggest" "$binary_new_tmp" ||
     fail "Could not install the program. Nothing was changed."
+  installed_binary_sha="$(sha256sum -- "$binary_new_tmp" | cut -d' ' -f1)"
   binary_rollback_armed=true
+  binary_replaced=true
   if ! run mv -f -- "$binary_new_tmp" "$target"; then
+    binary_replaced=false # $target is untouched
     if restore_binary; then
       fail "Could not install the program; restored the previous one."
     else
@@ -338,21 +367,32 @@ install_binary() {
   binary_new_tmp=""
 }
 
-# Puts the previous program back (or removes the new one if there was none)
+# Puts the previous program back (or removes the new one if there was none). It
+# only touches $target while that is still the program this run installed (or is
+# gone): anything else there was put by someone else and is left alone.
 restore_binary() {
   if ! $binary_rollback_armed; then
     return 0
   fi
   binary_rollback_armed=false
   local ok=true
-  if $had_binary; then
-    if [[ -e $binary_backup_dir/typesuggest || -L $binary_backup_dir/typesuggest ]]; then
-      run mv -f -- "$binary_backup_dir/typesuggest" "$target" || ok=false
+  if ! $binary_replaced; then
+    :
+  elif [[ ! -e $target && ! -L $target ]] || target_is_ours; then
+    if $had_binary; then
+      if [[ -e $binary_backup_dir/typesuggest || -L $binary_backup_dir/typesuggest ]]; then
+        run mv -f -- "$binary_backup_dir/typesuggest" "$target" || ok=false
+      else
+        ok=false
+      fi
     else
-      ok=false
+      run rm -f -- "$target" || ok=false
     fi
+  elif $had_binary; then
+    printf '%s%s was replaced during setup by something other than the program setup installed; not overwriting it.%s\n' "$red" "$target" "$reset" >&2
+    ok=false
   else
-    run rm -f -- "$target" || ok=false
+    printf '%s%s was replaced during setup by something other than the program setup installed; keeping it.%s\n' "$red" "$target" "$reset" >&2
   fi
   if $ok; then
     binary_restored=true
@@ -405,12 +445,18 @@ restore_services() {
       run systemctl --user stop typesuggest.service || restore_failures+=("stop typesuggest.service")
     fi
     if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
-      if run rm -f "$service_file"; then
-        drop_owned_record "systemd-unit" || restore_failures+=("drop the ownership record of $service_file")
+      if owned_file_is_ours "systemd-unit" "$service_file"; then
+        if run rm -f -- "$service_file"; then
+          drop_owned_record "systemd-unit" || restore_failures+=("drop the ownership record of $service_file")
+        else
+          restore_failures+=("remove created $service_file")
+        fi
+        run systemctl --user daemon-reload || restore_failures+=("systemctl --user daemon-reload")
       else
-        restore_failures+=("remove created $service_file")
+        # Not what setup staged (or not recorded): a unit that appeared meanwhile is the user's
+        printf '%sKeeping %s: it is not the unit TypeSuggest setup created.%s\n' "$red" "$service_file" "$reset" >&2
+        drop_owned_record "systemd-unit" || restore_failures+=("drop the stale ownership record of $service_file")
       fi
-      run systemctl --user daemon-reload || restore_failures+=("systemctl --user daemon-reload")
     elif ! $had_service_file && [[ ! -e $service_file && ! -L $service_file ]]; then
       drop_owned_record "systemd-unit" || restore_failures+=("drop the pending ownership record of $service_file")
     fi
