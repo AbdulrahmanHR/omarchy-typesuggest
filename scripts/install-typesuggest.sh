@@ -42,6 +42,10 @@ fcitx5_was_active=false
 rollback_armed=false
 typesuggest_started=false
 qt_env_written=false
+unit_loaded=false
+unit_running=false
+unit_enabled=false
+unit_file_state=""
 target_dir="$(dirname "$target")"
 had_binary=false
 binary_backup_dir=""
@@ -80,6 +84,87 @@ acquire_lock() {
     fail "Another TypeSuggest setup or uninstall is running. Nothing was changed."
 }
 acquire_lock
+
+# State of a systemd user unit, from `systemctl --user show` (the exit status of
+# is-active/is-enabled can't tell "inactive" from "can't reach the user manager").
+# Sets unit_loaded, unit_running, unit_enabled (true/false) and unit_file_state.
+# Returns 1 when the manager can't be queried: the state is then unknown.
+query_unit() {
+  local out key val load="" active="" ufs=""
+  out="$(systemctl --user show -p LoadState -p ActiveState -p UnitFileState -- "$1" 2>/dev/null)" || return 1
+  while IFS== read -r key val; do
+    case $key in
+      LoadState) load=$val ;;
+      ActiveState) active=$val ;;
+      UnitFileState) ufs=$val ;;
+    esac
+  done <<<"$out"
+  [[ -n $load && -n $active ]] || return 1
+  unit_loaded=false
+  [[ $load == loaded ]] && unit_loaded=true
+  unit_running=false
+  case $active in active | reloading | activating | deactivating | refreshing) unit_running=true ;; esac
+  unit_enabled=false
+  case $ufs in enabled | enabled-runtime | alias) unit_enabled=true ;; esac # static units have nothing to enable or disable
+  unit_file_state=$ufs
+  return 0
+}
+
+# Ownership records (owned-files, "kind sha path"). A record whose sha is
+# "pending" is written before setup publishes the file: if the file exists, the
+# interrupted setup created it. Records are replaced atomically and synced.
+write_owned_records() {
+  local dir tmp_state
+  dir="$(dirname "$owned_state_file")"
+  mkdir -p "$dir"
+  if (($# == 0)); then
+    rm -f -- "$owned_state_file"
+    return
+  fi
+  tmp_state="$(mktemp "$dir/.owned-files.XXXXXX")"
+  if printf '%s\n' "$@" >"$tmp_state" && sync -- "$tmp_state" && mv -f -- "$tmp_state" "$owned_state_file"; then
+    sync -- "$dir" 2>/dev/null || true # best effort: not every filesystem can sync a directory
+    return 0
+  fi
+  rm -f -- "$tmp_state"
+  return 1
+}
+
+# Sets the record of one kind ("kind sha path"), keeping the others; an empty sha drops it
+set_owned_record() {
+  local kind=$1 sha=$2 path=$3 line keep=()
+  if [[ -f $owned_state_file ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ -n $line && $line != "$kind "* ]]; then keep+=("$line"); fi
+    done <"$owned_state_file"
+  fi
+  if [[ -n $sha ]]; then keep+=("$kind $sha $path"); fi
+  write_owned_records "${keep[@]}"
+}
+
+# A previous setup that was interrupted may have published a file it had only
+# marked as pending. The file exists, so that setup created it: make the record
+# final. A pending record without a file is dropped.
+reconcile_pending_records() {
+  [[ -f $owned_state_file ]] || return 0
+  local line kind sha path keep=() changed=false
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -n $line ]] || continue
+    IFS=' ' read -r kind sha path <<<"$line"
+    if [[ $sha == pending ]]; then
+      changed=true
+      if [[ -f $path && ! -L $path ]]; then
+        printf '%s%s: left by an interrupted setup; recording it as created by TypeSuggest%s\n' "$dim" "$(tidy "$path")" "$reset"
+        keep+=("$kind $(sha256sum "$path" | cut -d' ' -f1) $path")
+      fi
+    else
+      keep+=("$line")
+    fi
+  done <"$owned_state_file"
+  if $changed; then
+    write_owned_records "${keep[@]}" || fail "Could not update $(tidy "$owned_state_file"). Nothing was changed."
+  fi
+}
 
 confirm() {
   if command -v gum >/dev/null 2>&1; then
@@ -158,32 +243,51 @@ add_ime_flag() {
   echo "$ime_flag" >>"$file"
 }
 
-# Records files created by TypeSuggest setup so uninstall only removes unmodified owned files
+# Marks a file setup is about to create. Done (and synced) before the file is
+# published, so an interruption can never leave an unrecorded file.
+mark_owned_pending() {
+  set_owned_record "$1" pending "$2"
+}
+
+# Makes the record final once the file is published
 record_owned_file() {
-  local kind=$1 path=$2 sha dir tmp_state
-  sha="$(sha256sum "$path" | cut -d' ' -f1)"
-  dir="$(dirname "$owned_state_file")"
-  mkdir -p "$dir"
-  tmp_state="$(mktemp "$dir/.owned-files.XXXXXX")"
-  if [[ -f $owned_state_file ]]; then
-    grep -v "^${kind} " "$owned_state_file" >"$tmp_state" || true
-  fi
-  printf '%s %s %s\n' "$kind" "$sha" "$path" >>"$tmp_state"
-  mv -f "$tmp_state" "$owned_state_file"
+  local kind=$1 path=$2
+  set_owned_record "$kind" "$(sha256sum "$path" | cut -d' ' -f1)" "$path"
+}
+
+drop_owned_record() {
+  set_owned_record "$1" "" ""
 }
 
 write_qt_env() {
+  local tmp_env
   if [[ -e $qt_env_file || -L $qt_env_file ]]; then
     printf '%s%s: already exists; keeping existing file%s\n' "$dim" "$(tidy "$qt_env_file")" "$reset"
     return 0
   fi
   printf '%s%s: QT_IM_MODULE=wayland%s\n' "$dim" "$(tidy "$qt_env_file")" "$reset"
   mkdir -p "$(dirname "$qt_env_file")"
-  cat >"$qt_env_file" <<'EOF'
+  mark_owned_pending "qt-env" "$qt_env_file"
+  tmp_env="$(mktemp "$qt_env_file.XXXXXX")"
+  cat >"$tmp_env" <<'EOF'
 # Written by the TypeSuggest installer: Qt apps use the Wayland input method
 # (TypeSuggest) instead of Fcitx5. uninstall-typesuggest.sh deletes this file if unchanged.
 QT_IM_MODULE=wayland
 EOF
+  chmod 644 "$tmp_env"
+  sync -- "$tmp_env"
+  # ln fails if the file appeared in the meantime, so a file that is not ours is never replaced
+  if ln -- "$tmp_env" "$qt_env_file" 2>/dev/null; then
+    rm -f -- "$tmp_env"
+  else
+    rm -f -- "$tmp_env"
+    drop_owned_record "qt-env"
+    if [[ -e $qt_env_file || -L $qt_env_file ]]; then
+      printf '%s%s: appeared meanwhile; keeping existing file%s\n' "$dim" "$(tidy "$qt_env_file")" "$reset"
+      return 0
+    fi
+    return 1
+  fi
   record_owned_file "qt-env" "$qt_env_file"
   qt_env_written=true
 }
@@ -266,15 +370,17 @@ restore_services() {
   local ts_now_enabled=false ts_now_active=false
   local fc_now_enabled=false fc_now_active=false
 
-  if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null; then
-    ts_now_enabled=true
-  fi
-  if systemctl --user is-active --quiet typesuggest.service 2>/dev/null; then
-    ts_now_active=true
+  local ts_known=false fc_known=false
+  if query_unit typesuggest.service; then
+    ts_known=true
+    ts_now_enabled=$unit_enabled
+    ts_now_active=$unit_running
   fi
 
   # Restore typesuggest.service first so a non-previously-active unit releases the IME seat before Fcitx5 restarts.
-  if ! $typesuggest_was_enabled && ! $typesuggest_was_active; then
+  if ! $ts_known; then
+    restore_failures+=("query typesuggest.service (the systemd user manager did not answer)")
+  elif ! $typesuggest_was_enabled && ! $typesuggest_was_active; then
     if $ts_now_enabled && $ts_now_active; then
       run systemctl --user disable --now typesuggest.service || restore_failures+=("disable/stop typesuggest.service")
     elif $ts_now_enabled; then
@@ -283,8 +389,14 @@ restore_services() {
       run systemctl --user stop typesuggest.service || restore_failures+=("stop typesuggest.service")
     fi
     if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
-      run rm -f "$service_file" || restore_failures+=("remove created $service_file")
+      if run rm -f "$service_file"; then
+        drop_owned_record "systemd-unit" || restore_failures+=("drop the ownership record of $service_file")
+      else
+        restore_failures+=("remove created $service_file")
+      fi
       run systemctl --user daemon-reload || restore_failures+=("systemctl --user daemon-reload")
+    elif ! $had_service_file && [[ ! -e $service_file && ! -L $service_file ]]; then
+      drop_owned_record "systemd-unit" || restore_failures+=("drop the pending ownership record of $service_file")
     fi
   elif $typesuggest_was_enabled && ! $typesuggest_was_active; then
     if ! $ts_now_enabled; then
@@ -314,14 +426,15 @@ restore_services() {
     fi
   fi
 
-  if systemctl --user is-enabled --quiet omarchy-fcitx5.service 2>/dev/null; then
-    fc_now_enabled=true
-  fi
-  if systemctl --user is-active --quiet omarchy-fcitx5.service 2>/dev/null; then
-    fc_now_active=true
+  if query_unit omarchy-fcitx5.service; then
+    fc_known=true
+    fc_now_enabled=$unit_enabled
+    fc_now_active=$unit_running
   fi
 
-  if $fcitx5_was_enabled && $fcitx5_was_active; then
+  if ! $fc_known; then
+    restore_failures+=("query omarchy-fcitx5.service (the systemd user manager did not answer)")
+  elif $fcitx5_was_enabled && $fcitx5_was_active; then
     if ! $fc_now_enabled && ! $fc_now_active; then
       run systemctl --user enable --now omarchy-fcitx5.service || restore_failures+=("enable and start omarchy-fcitx5.service")
     elif ! $fc_now_enabled; then
@@ -413,6 +526,19 @@ fi
 [[ $expected_sha =~ ^[0-9a-f]{64}$ ]] ||
   fail "This plugin version has no pinned checksum (release/typesuggest-x86_64.sha256). Nothing was changed."
 
+# The state everything is restored to on failure. If the user manager can't be
+# queried the state is unknown, and setup stops before changing anything.
+reconcile_pending_records
+[[ -e $service_file || -L $service_file ]] && had_service_file=true
+query_unit typesuggest.service ||
+  fail "Cannot query the systemd user manager (typesuggest.service). Nothing was changed."
+typesuggest_was_enabled=$unit_enabled
+typesuggest_was_active=$unit_running
+query_unit omarchy-fcitx5.service ||
+  fail "Cannot query the systemd user manager (omarchy-fcitx5.service). Nothing was changed."
+fcitx5_was_enabled=$unit_enabled
+fcitx5_was_active=$unit_running
+
 step "1/4 Downloading TypeSuggest $version"
 tmp="$(mktemp -d)"
 trap cleanup EXIT
@@ -427,19 +553,6 @@ echo "Checksum OK."
 install_binary
 
 step "2/4 Turning off Fcitx5"
-[[ -e $service_file || -L $service_file ]] && had_service_file=true
-if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null; then
-  typesuggest_was_enabled=true
-fi
-if systemctl --user is-active --quiet typesuggest.service 2>/dev/null; then
-  typesuggest_was_active=true
-fi
-if systemctl --user is-enabled --quiet omarchy-fcitx5.service 2>/dev/null; then
-  fcitx5_was_enabled=true
-fi
-if systemctl --user is-active --quiet omarchy-fcitx5.service 2>/dev/null; then
-  fcitx5_was_active=true
-fi
 rollback_armed=true
 fcitx5_stop_ok=true
 if $fcitx5_was_enabled && $fcitx5_was_active; then
@@ -460,11 +573,19 @@ if ! $fcitx5_stop_ok; then
 fi
 
 step "3/4 Starting TypeSuggest"
+# The program creates typesuggest.service if there is none. Record that first, so
+# a unit that exists is never mistaken for one that was there before setup.
+if ! $had_service_file && ! mark_owned_pending "systemd-unit" "$service_file"; then
+  if rollback; then
+    fail "Could not record the new service unit; restored previous service state."
+  else
+    fail "Could not record the new service unit, and restoring previous service state failed (see errors above)."
+  fi
+fi
 # This script holds the setup lock; tell the program so it does not wait on it
 if ! TYPESUGGEST_SETUP_LOCK_HELD=1 run "$target" --enable-autostart ||
   ! { typesuggest_restarted=true; run systemctl --user restart typesuggest; } ||
-  ! { sleep 2 && systemctl --user is-active --quiet typesuggest.service; } ||
-  ! systemctl --user is-enabled --quiet typesuggest.service; then
+  ! { sleep 2 && query_unit typesuggest.service && $unit_running && $unit_enabled; }; then
   printf '%sTypeSuggest is not running and enabled.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
   echo "If it says \"Input method unavailable\", another input method is still running."
   echo "TypeSuggest must also be enabled for the next login; otherwise no input method would start."
@@ -482,8 +603,13 @@ if [[ -n $binary_backup_dir ]]; then
   rm -rf -- "$binary_backup_dir" || printf '%sCould not remove the backup in %s%s\n' "$dim" "$binary_backup_dir" "$reset"
 fi
 printf '%sTypeSuggest is running.%s\n' "$green" "$reset"
-if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
-  record_owned_file "systemd-unit" "$service_file"
+if ! $had_service_file; then
+  if [[ -f $service_file && ! -L $service_file ]]; then
+    record_owned_file "systemd-unit" "$service_file"
+  else
+    # The packaged unit is in use: there is no file of ours to record
+    drop_owned_record "systemd-unit"
+  fi
 fi
 
 step "4/4 Suggestions in browsers, Electron and Qt apps"

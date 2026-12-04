@@ -52,6 +52,33 @@ acquire_lock() {
     fail "Another TypeSuggest setup or uninstall is running. Nothing was changed."
 }
 
+# State of a systemd user unit, from `systemctl --user show` (the exit status of
+# is-active/is-enabled can't tell "inactive" from "can't reach the user manager").
+# Sets unit_loaded, unit_running and unit_enabled (true/false). Returns 1 when
+# the manager can't be queried: the state is then unknown.
+unit_loaded=false
+unit_running=false
+unit_enabled=false
+query_unit() {
+  local out key val load="" active="" ufs=""
+  out="$(systemctl --user show -p LoadState -p ActiveState -p UnitFileState -- "$1" 2>/dev/null)" || return 1
+  while IFS== read -r key val; do
+    case $key in
+      LoadState) load=$val ;;
+      ActiveState) active=$val ;;
+      UnitFileState) ufs=$val ;;
+    esac
+  done <<<"$out"
+  [[ -n $load && -n $active ]] || return 1
+  unit_loaded=false
+  [[ $load == loaded ]] && unit_loaded=true
+  unit_running=false
+  case $active in active | reloading | activating | deactivating | refreshing) unit_running=true ;; esac
+  unit_enabled=false
+  case $ufs in enabled | enabled-runtime | alias) unit_enabled=true ;; esac # static units have nothing to enable or disable
+  return 0
+}
+
 confirm() {
   if command -v gum >/dev/null 2>&1; then
     gum confirm "$1" --default=No
@@ -164,6 +191,12 @@ remove_owned_file() {
     return 1
   fi
 
+  # "pending": setup marked this file before creating it, so a file that exists was created by setup
+  if [[ $expected_sha == pending ]]; then
+    run rm -f -- "$path" || return 2
+    return 0
+  fi
+
   actual_sha="$(sha256sum "$path" | cut -d' ' -f1)"
   if [[ $actual_sha == "$expected_sha" ]]; then
     run rm -f -- "$path" || return 2
@@ -194,17 +227,29 @@ update_owned_records() {
 
 acquire_lock
 
+# If the user manager can't be queried, nothing is known about the service: stop
+# before removing anything
+query_unit typesuggest.service ||
+  fail "Cannot query the systemd user manager, so it is unknown whether TypeSuggest is running. Nothing was removed."
+
 printf '%sRemove TypeSuggest%s\n\n' "$bold" "$reset"
 confirm "Stop TypeSuggest and remove the program?" || { echo "Nothing was changed."; exit 0; }
 
-# Stop it first. If that fails, change nothing else: a half-removed setup
-# (service running or enabled without its program) is worse than the original.
-if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null ||
-  systemctl --user is-active --quiet typesuggest.service 2>/dev/null; then
-  if ! run systemctl --user disable --now typesuggest.service; then
-    printf '\n%sCould not stop and disable typesuggest.service. Nothing else was removed.%s\n' "$red" "$reset" >&2
-    read -r -p "Press Enter to close. " _ || true
-    exit 1
+# Stop it first. If that fails, or the service can't be confirmed stopped, change
+# nothing else: a half-removed setup (service running or enabled without its
+# program) is worse than the original.
+abort_unstopped() {
+  printf '\n%s%s Nothing else was removed.%s\n' "$red" "$1" "$reset" >&2
+  read -r -p "Press Enter to close. " _ || true
+  exit 1
+}
+query_unit typesuggest.service || abort_unstopped "Cannot query the systemd user manager."
+if $unit_enabled || $unit_running; then
+  run systemctl --user disable --now typesuggest.service ||
+    abort_unstopped "Could not stop and disable typesuggest.service."
+  query_unit typesuggest.service || abort_unstopped "Cannot confirm that typesuggest.service stopped."
+  if $unit_running || $unit_enabled; then
+    abort_unstopped "typesuggest.service is still running or enabled."
   fi
 fi
 resolved_owned=()
@@ -250,9 +295,10 @@ update_owned_records
 rmdir "$(dirname "$owned_state_file")" 2>/dev/null || true
 
 # Without TypeSuggest, Fcitx5 is the only input method Omarchy has
-if systemctl --user cat omarchy-fcitx5.service >/dev/null 2>&1 &&
-  { ! systemctl --user is-enabled --quiet omarchy-fcitx5.service ||
-    ! systemctl --user is-active --quiet omarchy-fcitx5.service; }; then
+if ! query_unit omarchy-fcitx5.service; then
+  printf '%sCannot query omarchy-fcitx5.service; check that an input method is running.%s\n' "$red" "$reset" >&2
+  failures+=("query omarchy-fcitx5.service")
+elif $unit_loaded && { ! $unit_enabled || ! $unit_running; }; then
   if confirm_default_yes "Turn Omarchy's Fcitx5 input method back on?"; then
     run systemctl --user enable --now omarchy-fcitx5.service
   else

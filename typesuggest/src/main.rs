@@ -49,13 +49,26 @@ fn ensure_systemd_service(config_dir: &Path) -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .unwrap_or_else(|_| PathBuf::from("/usr/bin/typesuggest"));
-    let mut file = std::fs::OpenOptions::new()
+    // Write the whole unit beside the final name, then link it into place: the unit
+    // appears complete or not at all, and an existing file is never replaced
+    let temp = service_dir.join(format!(".typesuggest.service.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&service_file)?;
-    file.write_all(service_unit_for(&exe).as_bytes())?;
-    file.sync_all()?;
-    Ok(service_file)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(service_unit_for(&exe).as_bytes())?;
+            file.sync_all()
+        });
+    let published = written.and_then(|()| std::fs::hard_link(&temp, &service_file));
+    let _ = std::fs::remove_file(&temp);
+    match published {
+        Ok(()) => Ok(service_file),
+        // Someone created a unit meanwhile; theirs stays
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(service_file),
+        Err(e) => Err(e),
+    }
 }
 
 /// Atomically store `key = value` in config.toml (validated; other lines are kept)
@@ -209,13 +222,27 @@ fn print_autostart_status() {
     println!("  Service:   {}", active_str);
 }
 
-fn toggle_service(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let _lock = lock_setup()?;
-    let is_active = std::process::Command::new("systemctl")
+/// Whether typesuggest.service is running, from the state `systemctl is-active` prints. An
+/// empty or unknown answer (the user manager cannot be reached) is an error, not "stopped".
+fn service_is_running(systemctl: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let out = std::process::Command::new(systemctl)
         .args(["--user", "is-active", "typesuggest.service"])
         .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "active")
-        .unwrap_or(false);
+        .map_err(|e| format!("cannot run {}: {}", systemctl, e))?;
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "active" | "reloading" | "activating" | "deactivating" => Ok(true),
+        "inactive" | "failed" => Ok(false),
+        other => Err(format!(
+            "cannot tell whether typesuggest.service is running (systemctl said {:?})",
+            other
+        )
+        .into()),
+    }
+}
+
+fn toggle_service(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = lock_setup()?;
+    let is_active = service_is_running("systemctl")?;
 
     if is_active {
         user_systemctl("systemctl", &["stop", "typesuggest.service"])?;
@@ -1037,6 +1064,16 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A fork in a parallel test can briefly hold the script open for writing, which makes
+        // exec fail with "text file busy"; wait until it can be run
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("--probe").status() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
         path.to_string_lossy().into_owned()
     }
 
@@ -1107,13 +1144,64 @@ mod tests {
         let err = try_lock_setup(&path).unwrap_err();
         assert!(err.contains("another TypeSuggest setup or uninstall is running"));
         drop(first);
-        assert!(try_lock_setup(&path).is_ok());
+        // A child forked by a parallel test can hold a copy of the descriptor until it
+        // execs, so the release may take a moment to show
+        let mut relocked = try_lock_setup(&path);
+        for _ in 0..200 {
+            if relocked.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            relocked = try_lock_setup(&path);
+        }
+        assert!(relocked.is_ok());
+        drop(relocked);
 
         // A symlinked lock file is refused
         let link = temp_dir.join("link.lock");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(try_lock_setup(&link).is_err());
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_service_is_running_distinguishes_unknown_from_inactive() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_state_{}", unique_id));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let active = fake_systemctl(&temp_dir, "active", "#!/bin/sh\necho active\n");
+        let inactive = fake_systemctl(&temp_dir, "inactive", "#!/bin/sh\necho inactive\nexit 3\n");
+        let no_bus = fake_systemctl(
+            &temp_dir,
+            "nobus",
+            "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n",
+        );
+        assert!(service_is_running(&active).unwrap());
+        assert!(!service_is_running(&inactive).unwrap());
+        assert!(service_is_running(&no_bus).is_err());
+        assert!(service_is_running(&temp_dir.join("missing").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ensure_systemd_service_leaves_no_temp_file() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_atomic_{}", unique_id));
+        let service_file = ensure_systemd_service(&temp_dir).unwrap();
+        if service_file.starts_with(&temp_dir) {
+            let names: Vec<_> = std::fs::read_dir(service_file.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec!["typesuggest.service".to_string()]);
+        }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
