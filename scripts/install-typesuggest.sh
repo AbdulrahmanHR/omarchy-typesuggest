@@ -110,9 +110,11 @@ query_unit() {
   return 0
 }
 
-# Ownership records (owned-files, "kind sha path"). A record whose sha is
-# "pending" is written before setup publishes the file: if the file exists, the
-# interrupted setup created it. Records are replaced atomically and synced.
+# Ownership records (owned-files, "kind sha path"). Before setup publishes a file
+# its record is "kind pending:<sha of the exact content> path"; a file is only
+# ever treated as setup's if its current SHA-256 equals that sha. Records are
+# replaced atomically and synced. (typesuggest writes the same records for the
+# service unit it creates.)
 write_owned_records() {
   local dir tmp_state
   dir="$(dirname "$owned_state_file")"
@@ -143,19 +145,29 @@ set_owned_record() {
 }
 
 # A previous setup that was interrupted may have published a file it had only
-# marked as pending. The file exists, so that setup created it: make the record
-# final. A pending record without a file is dropped.
+# marked as pending. If the file now has exactly the recorded content it is the
+# one setup staged: make the record final. If it is missing the record is
+# dropped. If it has other content it belongs to the user (it is kept and the
+# record dropped), and so does any file behind a pending record without a sha
+# (written by an older version), which cannot be verified.
 reconcile_pending_records() {
   [[ -f $owned_state_file ]] || return 0
-  local line kind sha path keep=() changed=false
+  local line kind sha path keep=() changed=false actual
   while IFS= read -r line || [[ -n $line ]]; do
     [[ -n $line ]] || continue
     IFS=' ' read -r kind sha path <<<"$line"
-    if [[ $sha == pending ]]; then
+    if [[ $sha == pending || $sha == pending:* ]]; then
       changed=true
-      if [[ -f $path && ! -L $path ]]; then
-        printf '%s%s: left by an interrupted setup; recording it as created by TypeSuggest%s\n' "$dim" "$(tidy "$path")" "$reset"
-        keep+=("$kind $(sha256sum "$path" | cut -d' ' -f1) $path")
+      if [[ $sha == pending:* && -f $path && ! -L $path ]]; then
+        actual="$(sha256sum "$path" | cut -d' ' -f1)"
+        if [[ $actual == "${sha#pending:}" ]]; then
+          printf '%s%s: left by an interrupted setup; recording it as created by TypeSuggest%s\n' "$dim" "$(tidy "$path")" "$reset"
+          keep+=("$kind $actual $path")
+        else
+          printf '%s%s: differs from what an interrupted setup staged; keeping it as your file%s\n' "$dim" "$(tidy "$path")" "$reset"
+        fi
+      elif [[ -e $path || -L $path ]]; then
+        printf '%s%s: cannot be verified as created by TypeSuggest; keeping it as your file%s\n' "$dim" "$(tidy "$path")" "$reset"
       fi
     else
       keep+=("$line")
@@ -243,10 +255,11 @@ add_ime_flag() {
   echo "$ime_flag" >>"$file"
 }
 
-# Marks a file setup is about to create. Done (and synced) before the file is
-# published, so an interruption can never leave an unrecorded file.
+# Marks a file setup is about to create: kind, path, sha256 of the staged
+# content. Done (and synced) before the file is published, so an interruption
+# can never leave an unrecorded file.
 mark_owned_pending() {
-  set_owned_record "$1" pending "$2"
+  set_owned_record "$1" "pending:$3" "$2"
 }
 
 # Makes the record final once the file is published
@@ -267,7 +280,6 @@ write_qt_env() {
   fi
   printf '%s%s: QT_IM_MODULE=wayland%s\n' "$dim" "$(tidy "$qt_env_file")" "$reset"
   mkdir -p "$(dirname "$qt_env_file")"
-  mark_owned_pending "qt-env" "$qt_env_file"
   tmp_env="$(mktemp "$qt_env_file.XXXXXX")"
   cat >"$tmp_env" <<'EOF'
 # Written by the TypeSuggest installer: Qt apps use the Wayland input method
@@ -276,6 +288,10 @@ QT_IM_MODULE=wayland
 EOF
   chmod 644 "$tmp_env"
   sync -- "$tmp_env"
+  if ! mark_owned_pending "qt-env" "$qt_env_file" "$(sha256sum "$tmp_env" | cut -d' ' -f1)"; then
+    rm -f -- "$tmp_env"
+    return 1
+  fi
   # ln fails if the file appeared in the meantime, so a file that is not ours is never replaced
   if ln -- "$tmp_env" "$qt_env_file" 2>/dev/null; then
     rm -f -- "$tmp_env"
@@ -573,16 +589,9 @@ if ! $fcitx5_stop_ok; then
 fi
 
 step "3/4 Starting TypeSuggest"
-# The program creates typesuggest.service if there is none. Record that first, so
-# a unit that exists is never mistaken for one that was there before setup.
-if ! $had_service_file && ! mark_owned_pending "systemd-unit" "$service_file"; then
-  if rollback; then
-    fail "Could not record the new service unit; restored previous service state."
-  else
-    fail "Could not record the new service unit, and restoring previous service state failed (see errors above)."
-  fi
-fi
-# This script holds the setup lock; tell the program so it does not wait on it
+# If there is no unit, the program creates one and records it (pending, then final)
+# in owned-files itself. This script holds the setup lock; tell the program so it
+# does not wait on it
 if ! TYPESUGGEST_SETUP_LOCK_HELD=1 run "$target" --enable-autostart ||
   ! { typesuggest_restarted=true; run systemctl --user restart typesuggest; } ||
   ! { sleep 2 && query_unit typesuggest.service && $unit_running && $unit_enabled; }; then
@@ -603,14 +612,6 @@ if [[ -n $binary_backup_dir ]]; then
   rm -rf -- "$binary_backup_dir" || printf '%sCould not remove the backup in %s%s\n' "$dim" "$binary_backup_dir" "$reset"
 fi
 printf '%sTypeSuggest is running.%s\n' "$green" "$reset"
-if ! $had_service_file; then
-  if [[ -f $service_file && ! -L $service_file ]]; then
-    record_owned_file "systemd-unit" "$service_file"
-  else
-    # The packaged unit is in use: there is no file of ours to record
-    drop_owned_record "systemd-unit"
-  fi
-fi
 
 step "4/4 Suggestions in browsers, Electron and Qt apps"
 if ! ((${#flags_files[@]})) && ! $needs_qt_env; then

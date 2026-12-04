@@ -182,6 +182,17 @@ remove_owned_file() {
     return 1
   fi
 
+  # "pending:<sha>" is a record saved before an interrupted setup published the file. It
+  # counts only for a file with exactly that content, like a final record. A bare
+  # "pending" (older versions) has no content to compare, so it never counts.
+  if [[ $expected_sha == pending ]]; then
+    if [[ -e $path || -L $path ]]; then
+      printf 'Keeping %s (an interrupted setup recorded it without a checksum; cannot verify it is ours).\n' "$path"
+    fi
+    return 1
+  fi
+  expected_sha="${expected_sha#pending:}"
+
   if [[ ! -e $path && ! -L $path ]]; then
     return 0
   fi
@@ -189,12 +200,6 @@ remove_owned_file() {
   if [[ ! -f $path || -L $path ]]; then
     printf 'Keeping %s (modified or replaced since TypeSuggest setup).\n' "$path"
     return 1
-  fi
-
-  # "pending": setup marked this file before creating it, so a file that exists was created by setup
-  if [[ $expected_sha == pending ]]; then
-    run rm -f -- "$path" || return 2
-    return 0
   fi
 
   actual_sha="$(sha256sum "$path" | cut -d' ' -f1)"

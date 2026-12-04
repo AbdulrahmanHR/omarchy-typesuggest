@@ -1,6 +1,6 @@
 [package]
 name = "typesuggest"
-version = "1.5.5"
+version = "1.5.6"
 edition = "2024"
 authors = ["Abdulrahman Rahmouni <AbdulrahmanHR@users.noreply.github.com>"]
 description = "Native Windows-style hardware keyboard text suggestions for Linux on Wayland"
@@ -14,6 +14,7 @@ categories = ["command-line-utilities", "gui"]
 fontdue = "0.9.4"
 libc = "0.2"
 rustix = { version = "1.1.5", features = ["fs", "shm", "termios", "process", "event"] }
+sha2 = "0.10"
 tiny-skia = "0.12.0"
 wayland-client = { version = "0.31.15", features = ["dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }

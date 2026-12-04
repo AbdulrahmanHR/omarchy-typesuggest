@@ -9,6 +9,8 @@ use typesuggest::dict::{Dictionary, is_learnable_word};
 use typesuggest::engine::Engine;
 use wayland_client::Connection;
 
+mod owned;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit status when another input method holds the seat (see RestartPreventExitStatus in the unit)
 const EXIT_IME_UNAVAILABLE: i32 = 3;
@@ -33,8 +35,13 @@ fn service_unit_for(exe: &Path) -> String {
 }
 
 /// Make sure a `typesuggest.service` exists: the packaged one, or else a user unit in
-/// ~/.config/systemd/user (an existing user unit or symlink is never overwritten)
-fn ensure_systemd_service(config_dir: &Path) -> std::io::Result<PathBuf> {
+/// ~/.config/systemd/user (an existing user unit or symlink is never overwritten).
+///
+/// A unit created here is recorded in `owned_file` so uninstall-typesuggest.sh can remove it:
+/// the unit is staged and hashed, a `pending:<sha>` record is saved, the unit is linked into
+/// place, and the record is finalized to `<sha>`. After an interruption only a file whose
+/// SHA-256 equals the recorded one is ever treated as ours.
+fn ensure_systemd_service(config_dir: &Path, owned_file: &Path) -> std::io::Result<PathBuf> {
     use std::io::Write;
 
     let service_dir = config_dir.join("systemd").join("user");
@@ -49,25 +56,44 @@ fn ensure_systemd_service(config_dir: &Path) -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .unwrap_or_else(|_| PathBuf::from("/usr/bin/typesuggest"));
+    let unit = service_unit_for(&exe);
+    let sha = owned::sha256_hex(unit.as_bytes());
     // Write the whole unit beside the final name, then link it into place: the unit
     // appears complete or not at all, and an existing file is never replaced
     let temp = service_dir.join(format!(".typesuggest.service.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temp);
-    let written = std::fs::OpenOptions::new()
+    let staged = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
         .and_then(|mut file| {
-            file.write_all(service_unit_for(&exe).as_bytes())?;
+            file.write_all(unit.as_bytes())?;
             file.sync_all()
         });
-    let published = written.and_then(|()| std::fs::hard_link(&temp, &service_file));
+    let published = staged
+        .and_then(|()| {
+            owned::set_owned_record(
+                owned_file,
+                "systemd-unit",
+                Some((&format!("pending:{}", sha), &service_file)),
+            )
+        })
+        .and_then(|()| std::fs::hard_link(&temp, &service_file));
     let _ = std::fs::remove_file(&temp);
     match published {
-        Ok(()) => Ok(service_file),
-        // Someone created a unit meanwhile; theirs stays
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(service_file),
-        Err(e) => Err(e),
+        Ok(()) => {
+            owned::set_owned_record(owned_file, "systemd-unit", Some((&sha, &service_file)))?;
+            Ok(service_file)
+        }
+        // Someone created a unit meanwhile; theirs stays and is not ours
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            owned::set_owned_record(owned_file, "systemd-unit", None)?;
+            Ok(service_file)
+        }
+        Err(e) => {
+            let _ = owned::set_owned_record(owned_file, "systemd-unit", None);
+            Err(e)
+        }
     }
 }
 
@@ -118,8 +144,9 @@ fn user_systemctl(program: &str, args: &[&str]) -> Result<(), Box<dyn std::error
 fn enable_autostart_with(
     systemctl: &str,
     config_dir: &Path,
+    owned_file: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _service_file = ensure_systemd_service(config_dir)?;
+    let _service_file = ensure_systemd_service(config_dir, owned_file)?;
     user_systemctl(systemctl, &["daemon-reload"])?;
     user_systemctl(systemctl, &["enable", "typesuggest.service"])?;
     println!("Autostart enabled: typesuggest will start automatically on login.");
@@ -176,7 +203,9 @@ fn lock_setup() -> Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
 
 fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let _lock = lock_setup()?;
-    enable_autostart_with("systemctl", config_dir)
+    let owned_file =
+        owned::owned_files_path().ok_or("Cannot locate the state directory: HOME is not set")?;
+    enable_autostart_with("systemctl", config_dir, &owned_file)
 }
 
 fn disable_autostart() -> Result<(), Box<dyn std::error::Error>> {
@@ -248,7 +277,9 @@ fn toggle_service(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         user_systemctl("systemctl", &["stop", "typesuggest.service"])?;
         println!("typesuggest service stopped.");
     } else {
-        ensure_systemd_service(config_dir)?;
+        let owned_file = owned::owned_files_path()
+            .ok_or("Cannot locate the state directory: HOME is not set")?;
+        ensure_systemd_service(config_dir, &owned_file)?;
         user_systemctl("systemctl", &["daemon-reload"])?;
         user_systemctl("systemctl", &["start", "typesuggest.service"])?;
         println!("typesuggest service started.");
@@ -994,7 +1025,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let temp_dir = std::env::temp_dir().join(format!("typesuggest_unit_{}", unique_id));
-        let service_file = ensure_systemd_service(&temp_dir).unwrap();
+        let service_file =
+            ensure_systemd_service(&temp_dir, &temp_dir.join("state").join("owned-files")).unwrap();
         assert!(service_file.exists());
         let content = std::fs::read_to_string(&service_file).unwrap();
         assert!(content.contains("WantedBy=graphical-session.target"));
@@ -1029,14 +1061,16 @@ mod tests {
 
         // Preexisting empty file must remain untouched
         std::fs::write(&service_file, "").unwrap();
-        let resolved = ensure_systemd_service(&temp_dir).unwrap();
+        let resolved =
+            ensure_systemd_service(&temp_dir, &temp_dir.join("state").join("owned-files")).unwrap();
         assert_eq!(resolved, service_file);
         assert_eq!(std::fs::read_to_string(&service_file).unwrap(), "");
 
         // Preexisting custom file must remain untouched
         let custom = "[Unit]\nDescription=Custom unit\n";
         std::fs::write(&service_file, custom).unwrap();
-        let resolved = ensure_systemd_service(&temp_dir).unwrap();
+        let resolved =
+            ensure_systemd_service(&temp_dir, &temp_dir.join("state").join("owned-files")).unwrap();
         assert_eq!(resolved, service_file);
         assert_eq!(std::fs::read_to_string(&service_file).unwrap(), custom);
 
@@ -1044,7 +1078,8 @@ mod tests {
         std::fs::remove_file(&service_file).unwrap();
         let missing_target = temp_dir.join("nonexistent-unit");
         std::os::unix::fs::symlink(&missing_target, &service_file).unwrap();
-        let resolved = ensure_systemd_service(&temp_dir).unwrap();
+        let resolved =
+            ensure_systemd_service(&temp_dir, &temp_dir.join("state").join("owned-files")).unwrap();
         assert_eq!(resolved, service_file);
         assert!(
             service_file
@@ -1106,13 +1141,21 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        assert!(enable_autostart_with(&ok, &temp_dir).is_ok());
+        assert!(
+            enable_autostart_with(&ok, &temp_dir, &temp_dir.join("state").join("owned-files"))
+                .is_ok()
+        );
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("--user daemon-reload"));
         assert!(calls.contains("--user enable typesuggest.service"));
 
         std::fs::remove_file(&log).unwrap();
-        let err = enable_autostart_with(&enable_fails, &temp_dir).unwrap_err();
+        let err = enable_autostart_with(
+            &enable_fails,
+            &temp_dir,
+            &temp_dir.join("state").join("owned-files"),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("enable typesuggest.service"));
         assert!(
             std::fs::read_to_string(&log)
@@ -1120,8 +1163,22 @@ mod tests {
                 .contains("--user enable typesuggest.service")
         );
 
-        assert!(enable_autostart_with(&daemon_reload_fails, &temp_dir).is_err());
-        assert!(enable_autostart_with(&missing, &temp_dir).is_err());
+        assert!(
+            enable_autostart_with(
+                &daemon_reload_fails,
+                &temp_dir,
+                &temp_dir.join("state").join("owned-files")
+            )
+            .is_err()
+        );
+        assert!(
+            enable_autostart_with(
+                &missing,
+                &temp_dir,
+                &temp_dir.join("state").join("owned-files")
+            )
+            .is_err()
+        );
         assert!(user_systemctl(&enable_fails, &["stop", "x"]).is_ok());
         assert!(user_systemctl(&enable_fails, &["enable", "x"]).is_err());
 
@@ -1194,7 +1251,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let temp_dir = std::env::temp_dir().join(format!("typesuggest_atomic_{}", unique_id));
-        let service_file = ensure_systemd_service(&temp_dir).unwrap();
+        let service_file =
+            ensure_systemd_service(&temp_dir, &temp_dir.join("state").join("owned-files")).unwrap();
         if service_file.starts_with(&temp_dir) {
             let names: Vec<_> = std::fs::read_dir(service_file.parent().unwrap())
                 .unwrap()
@@ -1202,6 +1260,59 @@ mod tests {
                 .collect();
             assert_eq!(names, vec!["typesuggest.service".to_string()]);
         }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_created_unit_is_recorded_with_its_content_hash() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_record_{}", unique_id));
+        let owned_file = temp_dir.join("state").join("owned-files");
+        let service_file = ensure_systemd_service(&temp_dir, &owned_file).unwrap();
+        if service_file.starts_with(&temp_dir) {
+            let content = std::fs::read(&service_file).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&owned_file).unwrap(),
+                format!(
+                    "systemd-unit {} {}\n",
+                    owned::sha256_hex(&content),
+                    service_file.display()
+                )
+            );
+            // Nothing else is left in the state directory
+            assert_eq!(
+                std::fs::read_dir(owned_file.parent().unwrap())
+                    .unwrap()
+                    .count(),
+                1
+            );
+            // A second call finds the unit and leaves the record alone
+            let before = std::fs::read_to_string(&owned_file).unwrap();
+            ensure_systemd_service(&temp_dir, &owned_file).unwrap();
+            assert_eq!(std::fs::read_to_string(&owned_file).unwrap(), before);
+        } else {
+            // The packaged unit is in use: nothing is created or recorded
+            assert!(!owned_file.exists());
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_existing_unit_is_never_recorded_as_ours() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_norecord_{}", unique_id));
+        let owned_file = temp_dir.join("state").join("owned-files");
+        let service_dir = temp_dir.join("systemd").join("user");
+        std::fs::create_dir_all(&service_dir).unwrap();
+        std::fs::write(service_dir.join("typesuggest.service"), "[Unit]\n").unwrap();
+        ensure_systemd_service(&temp_dir, &owned_file).unwrap();
+        assert!(!owned_file.exists());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
