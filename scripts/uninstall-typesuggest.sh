@@ -20,9 +20,16 @@ owned_state_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/owned-files"
 qt_env_file="$config_home/environment.d/90-typesuggest.conf"
 ime_flag="--enable-wayland-ime"
 
+red=$'\033[31m'
+failures=()
+
+# Prints the command, runs it and remembers it if it failed
 run() {
   printf '%s$ %s%s\n' "$dim" "$*" "$reset"
-  "$@"
+  "$@" && return 0
+  local status=$?
+  failures+=("$*")
+  return "$status"
 }
 
 confirm() {
@@ -35,17 +42,41 @@ confirm() {
   fi
 }
 
+# Same, but Enter means yes
+confirm_default_yes() {
+  if command -v gum >/dev/null 2>&1; then
+    gum confirm "$1" --default=Yes
+  else
+    local answer
+    read -r -p "$1 [Y/n] " answer
+    [[ -z $answer || $answer == [yY] || $answer == [yY][eE][sS] ]]
+  fi
+}
+
 # Removes the flag line the installer added. A file the installer created is
 # deleted if nothing else was added to it since.
 remove_ime_flag() {
-  local change=$1 file=$2 rest
+  local change=$1 file=$2 rest status tmp_file
   [[ -f $file ]] || return 0
   rest="$(grep -vxF -- "$ime_flag" "$file")"
+  status=$?
+  # grep exits 1 when no other line is left; 2 means it could not read the file
+  if ((status > 1)); then
+    printf 'Keeping %s (could not read it).\n' "$file"
+    failures+=("remove $ime_flag from $file")
+    return 0
+  fi
   if [[ $change == created && -z ${rest//[[:space:]]/} ]]; then
     run rm -f "$file"
   else
     printf '%s%s: remove %s%s\n' "$dim" "$file" "$ime_flag" "$reset"
-    if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$file"; else : >"$file"; fi
+    # Write a copy and move it over the file so a failure never truncates it
+    tmp_file="$(mktemp "$file.XXXXXX")" && chmod --reference="$file" "$tmp_file" &&
+      { if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$tmp_file"; else : >"$tmp_file"; fi; } &&
+      mv -f -- "$tmp_file" "$file" || {
+      [[ -z ${tmp_file:-} ]] || rm -f -- "$tmp_file"
+      failures+=("remove $ime_flag from $file")
+    }
   fi
 }
 
@@ -89,7 +120,16 @@ remove_owned_file() {
 printf '%sRemove TypeSuggest%s\n\n' "$bold" "$reset"
 confirm "Stop TypeSuggest and remove the program?" || { echo "Nothing was changed."; exit 0; }
 
-run systemctl --user disable --now typesuggest.service
+# Stop it first. If that fails, change nothing else: a half-removed setup
+# (service running or enabled without its program) is worse than the original.
+if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null ||
+  systemctl --user is-active --quiet typesuggest.service 2>/dev/null; then
+  if ! run systemctl --user disable --now typesuggest.service; then
+    printf '\n%sCould not stop and disable typesuggest.service. Nothing else was removed.%s\n' "$red" "$reset" >&2
+    read -r -p "Press Enter to close. " _ || true
+    exit 1
+  fi
+fi
 remove_owned_file "systemd-unit" "$service_file" || true
 run rm -f "$target"
 
@@ -117,14 +157,26 @@ run systemctl --user daemon-reload
 # Drop the session's copy of QT_IM_MODULE so the next login uses Omarchy's value again
 $qt_env_removed && run systemctl --user unset-environment QT_IM_MODULE
 
+# Without TypeSuggest, Fcitx5 is the only input method Omarchy has
 if systemctl --user cat omarchy-fcitx5.service >/dev/null 2>&1 &&
-  ! systemctl --user is-enabled --quiet omarchy-fcitx5.service &&
-  confirm "Turn Omarchy's Fcitx5 input method back on?"; then
-  run systemctl --user enable --now omarchy-fcitx5.service
+  { ! systemctl --user is-enabled --quiet omarchy-fcitx5.service ||
+    ! systemctl --user is-active --quiet omarchy-fcitx5.service; }; then
+  if confirm_default_yes "Turn Omarchy's Fcitx5 input method back on?"; then
+    run systemctl --user enable --now omarchy-fcitx5.service
+  else
+    printf '%sFcitx5 stays off, so no input method will run until you turn one on.%s\n' "$red" "$reset"
+  fi
 fi
 
 if [[ -d $config_dir ]] && confirm "Also delete settings and learned phrases ($config_dir)?"; then
   run rm -rf "$config_dir"
+fi
+
+if ((${#failures[@]})); then
+  printf '\n%sThese steps failed:%s\n' "$red" "$reset" >&2
+  printf '  %s\n' "${failures[@]}" >&2
+  read -r -p "Press Enter to close. " _ || true
+  exit 1
 fi
 
 printf '\nTypeSuggest removed.'

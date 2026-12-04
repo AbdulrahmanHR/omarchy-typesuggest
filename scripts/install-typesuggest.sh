@@ -42,6 +42,14 @@ fcitx5_was_active=false
 rollback_armed=false
 typesuggest_started=false
 qt_env_written=false
+target_dir="$(dirname "$target")"
+had_binary=false
+binary_backup_dir=""
+binary_new_tmp=""
+binary_rollback_armed=false
+typesuggest_restarted=false
+binary_restored=false
+binary_restore_failed=false
 
 run() {
   printf '%s$ %s%s\n' "$dim" "$*" "$reset"
@@ -127,11 +135,12 @@ add_ime_flag() {
   local file=$1 change=added
   [[ -e $file ]] || change=created
   printf '%s%s: add %s%s\n' "$dim" "$(tidy "$file")" "$ime_flag" "$reset"
+  # Record first, so a change is never left that uninstall-typesuggest.sh doesn't know about
+  remember "$change $file"
   mkdir -p "$(dirname "$file")"
   # Start on a new line if the file doesn't end with one
   if [[ -s $file && -n $(tail -c1 "$file") ]]; then echo >>"$file"; fi
   echo "$ime_flag" >>"$file"
-  remember "$change $file"
 }
 
 # Records files created by TypeSuggest setup so uninstall only removes unmodified owned files
@@ -162,6 +171,74 @@ QT_IM_MODULE=wayland
 EOF
   record_owned_file "qt-env" "$qt_env_file"
   qt_env_written=true
+}
+
+# Replaces the installed program. The previous one (if any) is copied aside first
+# and rollback is armed before the new one lands, so any later failure can put
+# the old program back. The new program is moved into place in one step.
+install_binary() {
+  if [[ -d $target && ! -L $target ]]; then
+    fail "$target is a directory. Nothing was changed."
+  fi
+  mkdir -p "$target_dir"
+  if [[ -e $target || -L $target ]]; then
+    had_binary=true
+    binary_backup_dir="$(mktemp -d "$target_dir/.typesuggest-backup.XXXXXX")" ||
+      fail "Could not create a backup directory in $target_dir. Nothing was changed."
+    run cp -a -- "$target" "$binary_backup_dir/typesuggest" ||
+      fail "Could not back up the installed program. Nothing was changed."
+  fi
+  binary_new_tmp="$(mktemp "$target_dir/.typesuggest-new.XXXXXX")" ||
+    fail "Could not create a temporary file in $target_dir. Nothing was changed."
+  run install -m755 "$tmp/typesuggest" "$binary_new_tmp" ||
+    fail "Could not install the program. Nothing was changed."
+  binary_rollback_armed=true
+  if ! run mv -f -- "$binary_new_tmp" "$target"; then
+    if restore_binary; then
+      fail "Could not install the program; restored the previous one."
+    else
+      fail "Could not install the program, and restoring the previous one failed (see errors above)."
+    fi
+  fi
+  binary_new_tmp=""
+}
+
+# Puts the previous program back (or removes the new one if there was none)
+restore_binary() {
+  if ! $binary_rollback_armed; then
+    return 0
+  fi
+  binary_rollback_armed=false
+  local ok=true
+  if $had_binary; then
+    if [[ -e $binary_backup_dir/typesuggest || -L $binary_backup_dir/typesuggest ]]; then
+      run mv -f -- "$binary_backup_dir/typesuggest" "$target" || ok=false
+    else
+      ok=false
+    fi
+  else
+    run rm -f -- "$target" || ok=false
+  fi
+  if $ok; then
+    binary_restored=true
+    [[ -z $binary_backup_dir ]] || rm -rf -- "$binary_backup_dir" || true
+  else
+    printf '\n%sWarning: failed to restore the previous TypeSuggest program.%s\n' "$red" "$reset" >&2
+    binary_restore_failed=true
+    if $had_binary; then
+      printf '  %sA copy is kept in %s%s\n' "$red" "$binary_backup_dir" "$reset" >&2
+    fi
+    return 1
+  fi
+  return 0
+}
+
+# Everything changed so far, undone: the program first, then the services
+rollback() {
+  local status=0
+  restore_binary || status=1
+  restore_services || status=1
+  return "$status"
 }
 
 restore_services() {
@@ -205,16 +282,20 @@ restore_services() {
     if $ts_now_enabled; then
       run systemctl --user disable typesuggest.service || restore_failures+=("disable typesuggest.service")
     fi
-    if ! $ts_now_active; then
-      run systemctl --user start typesuggest.service || restore_failures+=("restart preexisting typesuggest.service")
+    if ! $ts_now_active || { $typesuggest_restarted && $binary_restored; }; then
+      run systemctl --user restart typesuggest.service || restore_failures+=("restart preexisting typesuggest.service")
     fi
   else
     if ! $ts_now_enabled && ! $ts_now_active; then
       run systemctl --user enable --now typesuggest.service || restore_failures+=("re-enable and start preexisting typesuggest.service")
-    elif ! $ts_now_enabled; then
-      run systemctl --user enable typesuggest.service || restore_failures+=("re-enable preexisting typesuggest.service")
-    elif ! $ts_now_active; then
-      run systemctl --user start typesuggest.service || restore_failures+=("start preexisting typesuggest.service")
+    else
+      if ! $ts_now_enabled; then
+        run systemctl --user enable typesuggest.service || restore_failures+=("re-enable preexisting typesuggest.service")
+      fi
+      # The new program may be running; bring the previous one back up
+      if ! $ts_now_active || { $typesuggest_restarted && $binary_restored; }; then
+        run systemctl --user restart typesuggest.service || restore_failures+=("restart preexisting typesuggest.service")
+      fi
     fi
   fi
 
@@ -261,11 +342,17 @@ restore_services() {
 }
 
 cleanup() {
+  if ! $typesuggest_started && { $binary_rollback_armed || $rollback_armed; }; then
+    rollback || true
+  fi
+  if [[ -n $binary_backup_dir ]] && ! $binary_restore_failed; then
+    rm -rf -- "$binary_backup_dir"
+  fi
+  if [[ -n $binary_new_tmp ]]; then
+    rm -f -- "$binary_new_tmp"
+  fi
   if [[ -n $tmp ]]; then
     rm -rf "$tmp"
-  fi
-  if $rollback_armed && ! $typesuggest_started; then
-    restore_services || true
   fi
 }
 
@@ -314,13 +401,15 @@ fi
 step "1/4 Downloading TypeSuggest $version"
 tmp="$(mktemp -d)"
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 run curl -fL --proto '=https' --tlsv1.2 -o "$tmp/typesuggest" "$url" ||
   fail "The download failed. Nothing was changed."
 actual_sha="$(sha256sum "$tmp/typesuggest" | cut -d' ' -f1)"
 [[ $actual_sha == "$expected_sha" ]] ||
   fail "Checksum mismatch (got $actual_sha). Refusing to install; nothing was changed."
 echo "Checksum OK."
-run install -Dm755 "$tmp/typesuggest" "$target"
+install_binary
 
 step "2/4 Turning off Fcitx5"
 [[ -e $service_file || -L $service_file ]] && had_service_file=true
@@ -348,7 +437,7 @@ else
   echo "Fcitx5 is not running; nothing to turn off."
 fi
 if ! $fcitx5_stop_ok; then
-  if restore_services; then
+  if rollback; then
     fail "Failed to turn off Fcitx5; restored previous service state."
   else
     fail "Failed to turn off Fcitx5, and restoring previous service state failed (see errors above)."
@@ -357,18 +446,25 @@ fi
 
 step "3/4 Starting TypeSuggest"
 if ! run "$target" --enable-autostart ||
-  ! run systemctl --user restart typesuggest ||
-  ! { sleep 2 && systemctl --user is-active --quiet typesuggest; }; then
-  printf '%sTypeSuggest is not running.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
+  ! { typesuggest_restarted=true; run systemctl --user restart typesuggest; } ||
+  ! { sleep 2 && systemctl --user is-active --quiet typesuggest.service; } ||
+  ! systemctl --user is-enabled --quiet typesuggest.service; then
+  printf '%sTypeSuggest is not running and enabled.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
   echo "If it says \"Input method unavailable\", another input method is still running."
-  if restore_services; then
+  echo "TypeSuggest must also be enabled for the next login; otherwise no input method would start."
+  if rollback; then
     fail "TypeSuggest failed to start; restored previous service state."
   else
     fail "TypeSuggest failed to start, and restoring previous service state failed (see errors above)."
   fi
 fi
 rollback_armed=false
+binary_rollback_armed=false
 typesuggest_started=true
+# Success: drop the backup of the previous program
+if [[ -n $binary_backup_dir ]]; then
+  rm -rf -- "$binary_backup_dir" || printf '%sCould not remove the backup in %s%s\n' "$dim" "$binary_backup_dir" "$reset"
+fi
 printf '%sTypeSuggest is running.%s\n' "$green" "$reset"
 if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
   record_owned_file "systemd-unit" "$service_file"

@@ -88,31 +88,38 @@ fn set_config_value(path: &Path, key: &str, value: &str) -> Result<String, Strin
     Ok(line)
 }
 
-fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let _service_file = ensure_systemd_service(config_dir)?;
-    let _ = std::process::Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status();
-    let status = std::process::Command::new("systemctl")
-        .args(["--user", "enable", "typesuggest.service"])
-        .status()?;
+/// Run `<program> --user <args...>` (normally systemctl) and fail unless it exits 0
+fn user_systemctl(program: &str, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let status = std::process::Command::new(program)
+        .arg("--user")
+        .args(args)
+        .status()
+        .map_err(|e| format!("cannot run {} --user {}: {}", program, args.join(" "), e))?;
     if status.success() {
-        println!("Autostart enabled: typesuggest will start automatically on login.");
+        Ok(())
     } else {
-        eprintln!("Failed to enable typesuggest.service via systemctl.");
+        Err(format!("{} --user {} failed ({})", program, args.join(" "), status).into())
     }
+}
+
+fn enable_autostart_with(
+    systemctl: &str,
+    config_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _service_file = ensure_systemd_service(config_dir)?;
+    user_systemctl(systemctl, &["daemon-reload"])?;
+    user_systemctl(systemctl, &["enable", "typesuggest.service"])?;
+    println!("Autostart enabled: typesuggest will start automatically on login.");
     Ok(())
 }
 
+fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    enable_autostart_with("systemctl", config_dir)
+}
+
 fn disable_autostart() -> Result<(), Box<dyn std::error::Error>> {
-    let status = std::process::Command::new("systemctl")
-        .args(["--user", "disable", "typesuggest.service"])
-        .status()?;
-    if status.success() {
-        println!("Autostart disabled: typesuggest will not start automatically on login.");
-    } else {
-        eprintln!("Failed to disable typesuggest.service via systemctl.");
-    }
+    user_systemctl("systemctl", &["disable", "typesuggest.service"])?;
+    println!("Autostart disabled: typesuggest will not start automatically on login.");
     Ok(())
 }
 
@@ -160,27 +167,13 @@ fn toggle_service(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false);
 
     if is_active {
-        let status = std::process::Command::new("systemctl")
-            .args(["--user", "stop", "typesuggest.service"])
-            .status()?;
-        if status.success() {
-            println!("typesuggest service stopped.");
-        } else {
-            eprintln!("Failed to stop typesuggest.service via systemctl.");
-        }
+        user_systemctl("systemctl", &["stop", "typesuggest.service"])?;
+        println!("typesuggest service stopped.");
     } else {
-        let _ = ensure_systemd_service(config_dir);
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status();
-        let status = std::process::Command::new("systemctl")
-            .args(["--user", "start", "typesuggest.service"])
-            .status()?;
-        if status.success() {
-            println!("typesuggest service started.");
-        } else {
-            eprintln!("Failed to start typesuggest.service via systemctl.");
-        }
+        ensure_systemd_service(config_dir)?;
+        user_systemctl("systemctl", &["daemon-reload"])?;
+        user_systemctl("systemctl", &["start", "typesuggest.service"])?;
+        println!("typesuggest service started.");
     }
     Ok(())
 }
@@ -464,7 +457,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let user_bigrams_path = app_config_dir.join("user_bigrams.tsv");
                 let _ = std::fs::remove_file(user_bigrams_path.with_extension("tsv.tmp"));
                 if user_bigrams_path.exists() {
-                    let _ = std::fs::remove_file(&user_bigrams_path);
+                    std::fs::remove_file(&user_bigrams_path)
+                        .map_err(|e| format!("cannot remove {:?}: {}", user_bigrams_path, e))?;
                     println!(
                         "Successfully cleared learned user phrases ({:?}).",
                         user_bigrams_path
@@ -982,6 +976,66 @@ mod tests {
                 .is_symlink()
         );
         assert!(!missing_target.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Write an executable stand-in for systemctl that exits with `code`
+    fn fake_systemctl(dir: &Path, name: &str, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn test_enable_autostart_fails_when_enable_fails() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_enable_{}", unique_id));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let log = temp_dir.join("calls.log");
+        let ok = fake_systemctl(
+            &temp_dir,
+            "ok",
+            &format!("#!/bin/sh\necho \"$@\" >>'{}'\nexit 0\n", log.display()),
+        );
+        // Fails only for `enable`; daemon-reload succeeds
+        let enable_fails = fake_systemctl(
+            &temp_dir,
+            "enable-fails",
+            &format!(
+                "#!/bin/sh\necho \"$@\" >>'{}'\n[ \"$2\" = enable ] && exit 1\nexit 0\n",
+                log.display()
+            ),
+        );
+        let daemon_reload_fails = fake_systemctl(&temp_dir, "reload-fails", "#!/bin/sh\nexit 1\n");
+        let missing = temp_dir
+            .join("no-such-systemctl")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(enable_autostart_with(&ok, &temp_dir).is_ok());
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("--user daemon-reload"));
+        assert!(calls.contains("--user enable typesuggest.service"));
+
+        std::fs::remove_file(&log).unwrap();
+        let err = enable_autostart_with(&enable_fails, &temp_dir).unwrap_err();
+        assert!(err.to_string().contains("enable typesuggest.service"));
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("--user enable typesuggest.service")
+        );
+
+        assert!(enable_autostart_with(&daemon_reload_fails, &temp_dir).is_err());
+        assert!(enable_autostart_with(&missing, &temp_dir).is_err());
+        assert!(user_systemctl(&enable_fails, &["stop", "x"]).is_ok());
+        assert!(user_systemctl(&enable_fails, &["enable", "x"]).is_err());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
