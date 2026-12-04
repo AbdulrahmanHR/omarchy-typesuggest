@@ -113,11 +113,61 @@ fn enable_autostart_with(
     Ok(())
 }
 
+/// `$XDG_STATE_HOME/typesuggest/setup.lock`: the lock scripts/install-typesuggest.sh and
+/// scripts/uninstall-typesuggest.sh hold while they change files and service state
+fn setup_lock_path() -> Option<PathBuf> {
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(state_home.join("typesuggest").join("setup.lock"))
+}
+
+/// Take the exclusive lock at `path` without waiting. The lock lasts as long as the returned file.
+fn try_lock_setup(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("cannot create {:?}: {}", dir, e))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| format!("cannot open {:?}: {}", path, e))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(
+            "another TypeSuggest setup or uninstall is running; try again when it has finished"
+                .to_string(),
+        ),
+        Err(e) => Err(format!("cannot lock {:?}: {}", path, e)),
+    }
+}
+
+/// Serialize with the installer and uninstaller before changing the service. The installer
+/// holds the lock itself while it runs this program, and says so in the environment.
+fn lock_setup() -> Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
+    if std::env::var_os("TYPESUGGEST_SETUP_LOCK_HELD").is_some_and(|v| v == "1") {
+        return Ok(None);
+    }
+    let path = setup_lock_path().ok_or("Cannot locate the state directory: HOME is not set")?;
+    Ok(Some(try_lock_setup(&path)?))
+}
+
 fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = lock_setup()?;
     enable_autostart_with("systemctl", config_dir)
 }
 
 fn disable_autostart() -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = lock_setup()?;
     user_systemctl("systemctl", &["disable", "typesuggest.service"])?;
     println!("Autostart disabled: typesuggest will not start automatically on login.");
     Ok(())
@@ -160,6 +210,7 @@ fn print_autostart_status() {
 }
 
 fn toggle_service(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = lock_setup()?;
     let is_active = std::process::Command::new("systemctl")
         .args(["--user", "is-active", "typesuggest.service"])
         .output()
@@ -1036,6 +1087,32 @@ mod tests {
         assert!(enable_autostart_with(&missing, &temp_dir).is_err());
         assert!(user_systemctl(&enable_fails, &["stop", "x"]).is_ok());
         assert!(user_systemctl(&enable_fails, &["enable", "x"]).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_setup_lock_is_exclusive_and_released_on_drop() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("typesuggest_lock_{}", unique_id));
+        let path = temp_dir
+            .join("state")
+            .join("typesuggest")
+            .join("setup.lock");
+
+        let first = try_lock_setup(&path).unwrap();
+        let err = try_lock_setup(&path).unwrap_err();
+        assert!(err.contains("another TypeSuggest setup or uninstall is running"));
+        drop(first);
+        assert!(try_lock_setup(&path).is_ok());
+
+        // A symlinked lock file is refused
+        let link = temp_dir.join("link.lock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(try_lock_setup(&link).is_err());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

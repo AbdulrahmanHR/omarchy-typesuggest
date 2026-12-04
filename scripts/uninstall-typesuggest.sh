@@ -32,6 +32,26 @@ run() {
   return "$status"
 }
 
+fail() {
+  printf '\n%s%s%s\n' "$red" "$*" "$reset" >&2
+  read -r -p "Press Enter to close. " _ || true
+  exit 1
+}
+
+# One setup or uninstall at a time: both read and change the same files and
+# service state. The lock is held until this script exits.
+lock_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/setup.lock"
+acquire_lock() {
+  command -v flock >/dev/null 2>&1 || fail "flock (util-linux) is required. Nothing was changed."
+  mkdir -p -m 700 -- "$(dirname "$lock_file")" ||
+    fail "Could not create $(dirname "$lock_file"). Nothing was changed."
+  [[ ! -L $lock_file ]] || fail "$lock_file is a symlink. Nothing was changed."
+  { exec {lock_fd}>>"$lock_file"; } 2>/dev/null ||
+    fail "Could not open $lock_file. Nothing was changed."
+  flock -n "$lock_fd" ||
+    fail "Another TypeSuggest setup or uninstall is running. Nothing was changed."
+}
+
 confirm() {
   if command -v gum >/dev/null 2>&1; then
     gum confirm "$1" --default=No
@@ -53,34 +73,69 @@ confirm_default_yes() {
   fi
 }
 
+# Rewrites a records file so it holds exactly the given lines (none: the file is
+# removed). The new content is written beside it and renamed over it, so a
+# failure leaves the old records in place.
+write_records() {
+  local file=$1 tmp_records
+  shift
+  if (($# == 0)); then
+    run rm -f -- "$file"
+    return
+  fi
+  if tmp_records="$(mktemp "$file.XXXXXX")" &&
+    printf '%s\n' "$@" >"$tmp_records" &&
+    mv -f -- "$tmp_records" "$file"; then
+    return 0
+  fi
+  [[ -z ${tmp_records:-} ]] || rm -f -- "$tmp_records"
+  failures+=("update the records in $file")
+  return 1
+}
+
 # Removes the flag line the installer added. A file the installer created is
-# deleted if nothing else was added to it since.
+# deleted if nothing else was added to it since. Returns 0 when the file no
+# longer needs work, 1 when it still does (its record must be kept).
 remove_ime_flag() {
-  local change=$1 file=$2 rest status tmp_file
-  [[ -f $file ]] || return 0
-  rest="$(grep -vxF -- "$ime_flag" "$file")"
+  local change=$1 file=$2 real rest status tmp_file
+  [[ -e $file || -L $file ]] || return 0
+  # Edit what a symlinked flags file points to, and keep the link
+  real="$(readlink -f -- "$file")" || real=$file
+  [[ -f $real ]] || return 0
+  grep -qxF -- "$ime_flag" "$real" 2>/dev/null || {
+    # 1 means the flag is not there; anything else means it could not be read
+    (($? == 1)) && return 0
+    printf 'Keeping %s (could not read it).\n' "$file"
+    failures+=("remove $ime_flag from $file")
+    return 1
+  }
+  rest="$(grep -vxF -- "$ime_flag" "$real")"
   status=$?
   # grep exits 1 when no other line is left; 2 means it could not read the file
   if ((status > 1)); then
     printf 'Keeping %s (could not read it).\n' "$file"
     failures+=("remove $ime_flag from $file")
-    return 0
+    return 1
   fi
   if [[ $change == created && -z ${rest//[[:space:]]/} ]]; then
-    run rm -f "$file"
-  else
-    printf '%s%s: remove %s%s\n' "$dim" "$file" "$ime_flag" "$reset"
-    # Write a copy and move it over the file so a failure never truncates it
-    tmp_file="$(mktemp "$file.XXXXXX")" && chmod --reference="$file" "$tmp_file" &&
-      { if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$tmp_file"; else : >"$tmp_file"; fi; } &&
-      mv -f -- "$tmp_file" "$file" || {
-      [[ -z ${tmp_file:-} ]] || rm -f -- "$tmp_file"
-      failures+=("remove $ime_flag from $file")
-    }
+    run rm -f -- "$file"
+    return
   fi
+  printf '%s%s: remove %s%s\n' "$dim" "$file" "$ime_flag" "$reset"
+  # Write a copy and move it over the file so a failure never truncates it
+  if tmp_file="$(mktemp "$real.XXXXXX")" && chmod --reference="$real" "$tmp_file" &&
+    { if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$tmp_file"; else : >"$tmp_file"; fi; } &&
+    mv -f -- "$tmp_file" "$real"; then
+    return 0
+  fi
+  [[ -z ${tmp_file:-} ]] || rm -f -- "$tmp_file"
+  failures+=("remove $ime_flag from $file")
+  return 1
 }
 
 # Removes a file only if setup recorded ownership and its contents are unchanged.
+# Returns 0 when the file was removed or is already gone, 1 when it is kept on
+# purpose (not ours, or changed since setup) and 2 when removing it failed.
 remove_owned_file() {
   local kind=$1 path=$2
   local rec_kind rec_sha rec_path expected_sha="" actual_sha
@@ -100,22 +155,44 @@ remove_owned_file() {
     return 1
   fi
 
+  if [[ ! -e $path && ! -L $path ]]; then
+    return 0
+  fi
+
   if [[ ! -f $path || -L $path ]]; then
-    if [[ -e $path || -L $path ]]; then
-      printf 'Keeping %s (modified or replaced since TypeSuggest setup).\n' "$path"
-    fi
+    printf 'Keeping %s (modified or replaced since TypeSuggest setup).\n' "$path"
     return 1
   fi
 
   actual_sha="$(sha256sum "$path" | cut -d' ' -f1)"
   if [[ $actual_sha == "$expected_sha" ]]; then
-    run rm -f "$path"
+    run rm -f -- "$path" || return 2
     return 0
   fi
 
   printf 'Keeping %s (modified since TypeSuggest setup).\n' "$path"
   return 1
 }
+
+# Drops the ownership records whose cleanup is confirmed ("kind path" in
+# $resolved_owned) and keeps every other line, in one atomic rewrite
+update_owned_records() {
+  local line kind sha path item resolved keep=()
+  if [[ -f $owned_state_file ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ -n $line ]] || continue
+      IFS=' ' read -r kind sha path <<<"$line"
+      resolved=false
+      for item in "${resolved_owned[@]}"; do
+        [[ $item == "$kind $path" ]] && resolved=true
+      done
+      $resolved || keep+=("$line")
+    done <"$owned_state_file"
+    write_records "$owned_state_file" "${keep[@]}"
+  fi
+}
+
+acquire_lock
 
 printf '%sRemove TypeSuggest%s\n\n' "$bold" "$reset"
 confirm "Stop TypeSuggest and remove the program?" || { echo "Nothing was changed."; exit 0; }
@@ -130,32 +207,47 @@ if systemctl --user is-enabled --quiet typesuggest.service 2>/dev/null ||
     exit 1
   fi
 fi
-remove_owned_file "systemd-unit" "$service_file" || true
-run rm -f "$target"
+resolved_owned=()
+remove_owned_file "systemd-unit" "$service_file"
+unit_status=$?
+((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
+run rm -f -- "$target"
 
-# Undo the installer's step 4, and only what it changed
+# Undo the installer's step 4, and only what it changed. A record stays until
+# its own cleanup is confirmed, so a rerun picks up exactly what is left.
 app_settings_removed=false
 qt_env_removed=false
 if [[ -f $state_file ]]; then
   app_settings_removed=true
-  while read -r change file; do
-    remove_ime_flag "$change" "$file"
-  done <"$state_file"
-  run rm -f "$state_file"
-  rmdir "$(dirname "$state_file")" 2>/dev/null || true
+  flag_records_left=()
+  while IFS= read -r line <&3 || [[ -n $line ]]; do
+    [[ -n $line ]] || continue
+    change=${line%% *}
+    file=${line#* }
+    remove_ime_flag "$change" "$file" || flag_records_left+=("$line")
+  done 3<"$state_file"
+  write_records "$state_file" "${flag_records_left[@]}"
 fi
-if remove_owned_file "qt-env" "$qt_env_file"; then
+remove_owned_file "qt-env" "$qt_env_file"
+qt_status=$?
+if ((qt_status == 0)); then
   qt_env_removed=true
   app_settings_removed=true
-fi
-if [[ -f $owned_state_file ]]; then
-  run rm -f "$owned_state_file"
-  rmdir "$(dirname "$owned_state_file")" 2>/dev/null || true
 fi
 
 run systemctl --user daemon-reload
 # Drop the session's copy of QT_IM_MODULE so the next login uses Omarchy's value again
-$qt_env_removed && run systemctl --user unset-environment QT_IM_MODULE
+qt_post_ok=true
+if $qt_env_removed; then
+  run systemctl --user unset-environment QT_IM_MODULE || qt_post_ok=false
+fi
+# The Qt record stays if its follow-up failed (the next run does it again)
+if ((qt_status != 2)) && $qt_post_ok; then
+  resolved_owned+=("qt-env $qt_env_file")
+fi
+update_owned_records
+# Not an error if the directory is not empty: it also holds the lock file
+rmdir "$(dirname "$owned_state_file")" 2>/dev/null || true
 
 # Without TypeSuggest, Fcitx5 is the only input method Omarchy has
 if systemctl --user cat omarchy-fcitx5.service >/dev/null 2>&1 &&
@@ -175,6 +267,7 @@ fi
 if ((${#failures[@]})); then
   printf '\n%sThese steps failed:%s\n' "$red" "$reset" >&2
   printf '  %s\n' "${failures[@]}" >&2
+  printf 'The records for what is left were kept. Run the uninstaller again to finish.\n' >&2
   read -r -p "Press Enter to close. " _ || true
   exit 1
 fi

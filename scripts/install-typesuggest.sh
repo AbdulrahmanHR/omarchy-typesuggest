@@ -66,6 +66,21 @@ fail() {
   exit 1
 }
 
+# One setup or uninstall at a time: both read and change the same files and
+# service state. The lock is held until this script exits, rollback included.
+lock_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/setup.lock"
+acquire_lock() {
+  command -v flock >/dev/null 2>&1 || fail "flock (util-linux) is required. Nothing was changed."
+  mkdir -p -m 700 -- "$(dirname "$lock_file")" ||
+    fail "Could not create $(dirname "$lock_file"). Nothing was changed."
+  [[ ! -L $lock_file ]] || fail "$lock_file is a symlink. Nothing was changed."
+  { exec {lock_fd}>>"$lock_file"; } 2>/dev/null ||
+    fail "Could not open $lock_file. Nothing was changed."
+  flock -n "$lock_fd" ||
+    fail "Another TypeSuggest setup or uninstall is running. Nothing was changed."
+}
+acquire_lock
+
 confirm() {
   if command -v gum >/dev/null 2>&1; then
     gum confirm "$1"
@@ -445,7 +460,8 @@ if ! $fcitx5_stop_ok; then
 fi
 
 step "3/4 Starting TypeSuggest"
-if ! run "$target" --enable-autostart ||
+# This script holds the setup lock; tell the program so it does not wait on it
+if ! TYPESUGGEST_SETUP_LOCK_HELD=1 run "$target" --enable-autostart ||
   ! { typesuggest_restarted=true; run systemctl --user restart typesuggest; } ||
   ! { sleep 2 && systemctl --user is-active --quiet typesuggest.service; } ||
   ! systemctl --user is-enabled --quiet typesuggest.service; then
