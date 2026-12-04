@@ -136,6 +136,14 @@ function helpSupportsSettings(helpText) {
   return text.indexOf("--config-json") !== -1 && /--set\b/.test(text)
 }
 
+// Starting and stopping the service goes through `typesuggest --service-start` and
+// `--service-stop`, which start or stop only a unit TypeSuggest manages. Builds before
+// 1.5.11 lack them (and would start a daemon on an unknown flag), so those are refused.
+function helpSupportsServiceControl(helpText) {
+  var text = String(helpText || "")
+  return text.indexOf("--service-start") !== -1 && text.indexOf("--service-stop") !== -1
+}
+
 // The installed build's version from the first line of `typesuggest --help`
 // ("typesuggest v1.2.0 - ..."), or "" when it does not say.
 function helpVersion(helpText) {

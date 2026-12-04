@@ -4,6 +4,12 @@
 # autostart, the program in ~/.local/bin and the app settings its step 4
 # added. Asks before turning Omarchy's Fcitx5 back on and before deleting
 # settings and learned phrases.
+#
+# typesuggest.service is stopped, disabled and removed only if it is a unit
+# TypeSuggest manages (the packaged one, or the user unit setup created and
+# that is unchanged, with no drop-ins). This is checked again immediately
+# before every service change. A unit of your own is left exactly as it is,
+# running or not; the rest of TypeSuggest is still removed.
 
 set -uo pipefail
 
@@ -19,9 +25,15 @@ state_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/app-settings"
 owned_state_file="${XDG_STATE_HOME:-$HOME/.local/state}/typesuggest/owned-files"
 qt_env_file="$config_home/environment.d/90-typesuggest.conf"
 ime_flag="--enable-wayland-ime"
+plugin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+packaged_unit="/usr/lib/systemd/user/typesuggest.service"
 
 red=$'\033[31m'
 failures=()
+
+# The rule for which typesuggest.service TypeSuggest may manage, shared with the installer
+# shellcheck source=scripts/typesuggest-unit-lib.sh
+source "$plugin_dir/scripts/typesuggest-unit-lib.sh"
 
 # Prints the command, runs it and remembers it if it failed
 run() {
@@ -240,9 +252,29 @@ query_unit typesuggest.service ||
 printf '%sRemove TypeSuggest%s\n\n' "$bold" "$reset"
 confirm "Stop TypeSuggest and remove the program?" || { echo "Nothing was changed."; exit 0; }
 
+# Whether typesuggest.service is still a unit TypeSuggest manages. Run right before
+# every change to its service state or its file. Sets unit_kept (and says why, once)
+# when it is not: its state and file are then left alone. A check that could not be
+# made counts as a failure to finish (the rerun does the rest).
+unit_kept=false
+may_change_unit() {
+  $unit_kept && return 1
+  local status=0
+  unit_entitlement || status=$?
+  ((status == 0)) && return 0
+  unit_kept=true
+  if ((status == 2)); then
+    printf '%sCannot check typesuggest.service (%s). Leaving its state and file as they are.%s\n' "$red" "$entitlement_why" "$reset" >&2
+    failures+=("check typesuggest.service ($entitlement_why)")
+  else
+    printf '%sKeeping your typesuggest.service (%s): TypeSuggest does not manage it. It is not stopped, disabled or removed.%s\n' "$red" "$entitlement_why" "$reset"
+  fi
+  return 1
+}
+
 # Stop it first. If that fails, or the service can't be confirmed stopped, change
 # nothing else: a half-removed setup (service running or enabled without its
-# program) is worse than the original.
+# program) is worse than the original. A unit that is not ours is not touched at all.
 abort_unstopped() {
   printf '\n%s%s Nothing else was removed.%s\n' "$red" "$1" "$reset" >&2
   read -r -p "Press Enter to close. " _ || true
@@ -250,18 +282,38 @@ abort_unstopped() {
 }
 query_unit typesuggest.service || abort_unstopped "Cannot query the systemd user manager."
 if $unit_enabled || $unit_running; then
-  run systemctl --user disable --now typesuggest.service ||
-    abort_unstopped "Could not stop and disable typesuggest.service."
-  query_unit typesuggest.service || abort_unstopped "Cannot confirm that typesuggest.service stopped."
-  if $unit_running || $unit_enabled; then
-    abort_unstopped "typesuggest.service is still running or enabled."
+  if may_change_unit; then
+    run systemctl --user disable --now typesuggest.service ||
+      abort_unstopped "Could not stop and disable typesuggest.service."
+    query_unit typesuggest.service || abort_unstopped "Cannot confirm that typesuggest.service stopped."
+    if $unit_running || $unit_enabled; then
+      abort_unstopped "typesuggest.service is still running or enabled."
+    fi
   fi
+else
+  may_change_unit || true # nothing to stop; this only says early if the unit is not ours
 fi
 resolved_owned=()
-remove_owned_file "systemd-unit" "$service_file"
-unit_status=$?
-((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
+unit_removed=false
+if may_change_unit; then
+  remove_owned_file "systemd-unit" "$service_file"
+  unit_status=$?
+  ((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
+  ((unit_status != 0)) || unit_removed=true
+elif owned_file_is_ours "systemd-unit" "$service_file"; then
+  # Our file, but a drop-in or another unit now decides what runs: keep the file and its
+  # record so that a rerun removes it once that is gone
+  printf 'Keeping %s (a typesuggest.service TypeSuggest does not manage is in effect).\n' "$service_file"
+else
+  # Not ours (or changed since setup): kept, and the record it had is done with
+  remove_owned_file "systemd-unit" "$service_file"
+  unit_status=$?
+  ((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
+fi
 run rm -f -- "$target"
+if $unit_kept; then
+  printf 'The program %s is removed; if your own typesuggest.service runs it, that service can no longer start.\n' "$(tidy "$target")"
+fi
 
 # Undo the installer's step 4, and only what it changed. A record stays until
 # its own cleanup is confirmed, so a rerun picks up exactly what is left.
@@ -285,7 +337,29 @@ if ((qt_status == 0)); then
   app_settings_removed=true
 fi
 
-run systemctl --user daemon-reload
+# Only our own unit file was removed above; there is nothing to reload for a unit we kept.
+# systemd still names the file we just deleted until it reloads, so this check is not
+# unit_entitlement: no drop-ins, and no unit file other than ours or the packaged one.
+may_reload_after_removal() {
+  local out key val dropins="" frag="" load=""
+  out="$(systemctl --user show -p FragmentPath -p DropInPaths -p LoadState -- typesuggest.service 2>/dev/null)" || return 1
+  while IFS== read -r key val; do
+    case $key in
+      LoadState) load=$val ;;
+      FragmentPath) frag=$val ;;
+      DropInPaths) dropins=$val ;;
+    esac
+  done <<<"$out"
+  [[ -n $load && -z $dropins ]] || return 1
+  [[ -z $frag || $frag == "$service_file" || $frag == "$packaged_unit" ]]
+}
+if $unit_removed; then
+  if may_reload_after_removal; then
+    run systemctl --user daemon-reload
+  else
+    printf '%sNot reloading systemd: typesuggest.service now has drop-ins or another unit file that is not ours.%s\n' "$red" "$reset"
+  fi
+fi
 # Drop the session's copy of QT_IM_MODULE so the next login uses Omarchy's value again
 qt_post_ok=true
 if $qt_env_removed; then
@@ -303,6 +377,8 @@ rmdir "$(dirname "$owned_state_file")" 2>/dev/null || true
 if ! query_unit omarchy-fcitx5.service; then
   printf '%sCannot query omarchy-fcitx5.service; check that an input method is running.%s\n' "$red" "$reset" >&2
   failures+=("query omarchy-fcitx5.service")
+elif $unit_kept; then
+  printf 'Not turning Fcitx5 back on: your own typesuggest.service still decides what runs.\n'
 elif $unit_loaded && { ! $unit_enabled || ! $unit_running; }; then
   if confirm_default_yes "Turn Omarchy's Fcitx5 input method back on?"; then
     run systemctl --user enable --now omarchy-fcitx5.service

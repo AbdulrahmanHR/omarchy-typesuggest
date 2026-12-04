@@ -22,6 +22,8 @@ Item {
   // The installed build has --config-json and --set (checked via --help).
   property bool capabilityChecked: false
   property bool supportsSettings: false
+  // The installed build has --service-start and --service-stop (checked via --help)
+  property bool supportsServiceControl: false
   // Version of the installed build, from the first line of --help; "" if unknown
   property string daemonVersion: ""
   property bool running: false
@@ -111,6 +113,7 @@ Item {
       _desired = -1
       capabilityChecked = false
       supportsSettings = false
+      supportsServiceControl = false
       daemonVersion = ""
       configLoaded = false
       configError = ""
@@ -131,6 +134,7 @@ Item {
   function applyCapability(helpText) {
     capabilityChecked = true
     supportsSettings = Model.helpSupportsSettings(helpText)
+    supportsServiceControl = Model.helpSupportsServiceControl(helpText)
     daemonVersion = Model.helpVersion(helpText)
     if (!supportsSettings) configLoaded = false
     if (_wantConfig) {
@@ -201,20 +205,30 @@ Item {
     return true
   }
 
+  // The service is started and stopped only through typesuggest, which does it for a
+  // unit it manages and refuses a unit of the user's own. A build too old to do that
+  // is not asked: a raw systemctl would act on whatever typesuggest.service is.
+  readonly property string updateText: "Update TypeSuggest to turn it on or off from the panel"
+  function serviceControlAllowed() {
+    if (supportsServiceControl) return true
+    lastError = capabilityChecked ? updateText : "Still checking the installed TypeSuggest. Try again."
+    return false
+  }
+
   // On/off also sets autostart so the switch means the same after a login.
   function turnOn() {
-    if (!installed || serviceBusy) return
+    if (!installed || serviceBusy || !serviceControlAllowed()) return
     _desired = 1
     lastError = ""
     enqueue({ group: "service", kind: "service", argv: ["typesuggest", "--enable-autostart"], failText: "Could not enable autostart" })
-    enqueue({ group: "service", kind: "service", argv: ["systemctl", "--user", "start", "typesuggest"], verifyStart: true, failText: "Could not start TypeSuggest" })
+    enqueue({ group: "service", kind: "service", argv: ["typesuggest", "--service-start"], verifyStart: true, failText: "Could not start TypeSuggest" })
   }
 
   function turnOff() {
-    if (!installed || serviceBusy) return
+    if (!installed || serviceBusy || !serviceControlAllowed()) return
     _desired = 0
     lastError = ""
-    enqueue({ group: "service", kind: "service", argv: ["systemctl", "--user", "stop", "typesuggest"], failText: "Could not stop TypeSuggest" })
+    enqueue({ group: "service", kind: "service", argv: ["typesuggest", "--service-stop"], failText: "Could not stop TypeSuggest" })
     enqueue({ group: "service", kind: "service", argv: ["typesuggest", "--disable-autostart"], failText: "Could not disable autostart" })
   }
 

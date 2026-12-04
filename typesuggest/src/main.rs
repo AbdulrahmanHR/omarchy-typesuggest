@@ -301,6 +301,27 @@ fn setup_lock_path() -> Option<PathBuf> {
     Some(path)
 }
 
+const LOCK_BUSY: &str =
+    "another TypeSuggest setup or uninstall is running; try again when it has finished";
+
+/// How long a command waits for the setup lock before saying it is busy. A one-shot command
+/// that was started a moment earlier (a second click in the panel) is done by then.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Take the exclusive lock at `path`, retrying for up to `wait` while another process holds
+/// it. The lock lasts as long as the returned file.
+fn lock_setup_waiting(path: &Path, wait: std::time::Duration) -> Result<std::fs::File, String> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match try_lock_setup(path) {
+            Err(e) if e == LOCK_BUSY && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Take the exclusive lock at `path` without waiting. The lock lasts as long as the returned file.
 fn try_lock_setup(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -322,10 +343,7 @@ fn try_lock_setup(path: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("cannot open {:?}: {}", path, e))?;
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(file),
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(
-            "another TypeSuggest setup or uninstall is running; try again when it has finished"
-                .to_string(),
-        ),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(LOCK_BUSY.to_string()),
         Err(e) => Err(format!("cannot lock {:?}: {}", path, e)),
     }
 }
@@ -345,7 +363,7 @@ fn lock_setup_at(path: &Path) -> Result<Option<std::fs::File>, Box<dyn std::erro
     if std::env::var_os("TYPESUGGEST_SETUP_LOCK_HELD").is_some_and(|v| v == "1") {
         return Ok(None);
     }
-    Ok(Some(try_lock_setup(path)?))
+    Ok(Some(lock_setup_waiting(path, LOCK_WAIT)?))
 }
 
 fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -370,6 +388,32 @@ fn disable_autostart_with(
     check_unit_entitlement(systemctl, config_dir, owned_file)?;
     user_systemctl(systemctl, &["disable", "typesuggest.service"])?;
     println!("Autostart disabled: typesuggest will not start automatically on login.");
+    Ok(())
+}
+
+/// Start or stop typesuggest.service on behalf of the panel, under the setup lock and only
+/// for a unit TypeSuggest manages (checked immediately before the systemctl call)
+fn service_control(config_dir: &Path, start: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = lock_setup()?;
+    let owned_file =
+        owned::owned_files_path().ok_or("Cannot locate the state directory: HOME is not set")?;
+    service_control_with("systemctl", config_dir, &owned_file, start)
+}
+
+fn service_control_with(
+    systemctl: &str,
+    config_dir: &Path,
+    owned_file: &Path,
+    start: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_unit_entitlement(systemctl, config_dir, owned_file)?;
+    if start {
+        user_systemctl(systemctl, &["start", "typesuggest.service"])?;
+        println!("typesuggest service started.");
+    } else {
+        user_systemctl(systemctl, &["stop", "typesuggest.service"])?;
+        println!("typesuggest service stopped.");
+    }
     Ok(())
 }
 
@@ -488,6 +532,8 @@ fn unit_has_stopped(state: &str) -> bool {
 
 /// Options that make typesuggest do one thing and exit; any other typesuggest is the daemon
 const ONE_SHOT_OPTIONS: &[&str] = &[
+    "--service-start",
+    "--service-stop",
     "--version",
     "-v",
     "--help",
@@ -686,6 +732,8 @@ fn print_help() {
     println!("    --disable-autostart      Disable systemd user autostart");
     println!("    --status, --autostart-status Check autostart and running status");
     println!("    --toggle                 Toggle service on/off (start/stop)");
+    println!("    --service-start          Start the service (only a unit TypeSuggest manages)");
+    println!("    --service-stop           Stop the service (only a unit TypeSuggest manages)");
     println!("    --learn                  Enable dynamic user phrase learning (default)");
     println!("    --no-learn               Disable dynamic user phrase learning");
     println!("    --config-json            Print the settings in config.toml as JSON, then exit");
@@ -839,6 +887,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--status" | "--autostart-status" | "status" => {
                 print_autostart_status();
+                return Ok(());
+            }
+            "--service-start" | "--service-stop" => {
+                service_control(&config_dir, args[i] == "--service-start")?;
                 return Ok(());
             }
             "--toggle" | "toggle" => {
@@ -1039,7 +1091,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 overrides.bar_position =
                     BarPosition::parse(arg.trim_start_matches("--bar-position="));
             }
-            _ => {}
+            // An option this build does not know (a newer panel talking to an older program)
+            // must not start a second daemon
+            unknown => {
+                eprintln!(
+                    "typesuggest: unknown option '{}' (see --help); nothing was started",
+                    unknown
+                );
+                std::process::exit(2);
+            }
         }
         i += 1;
     }
@@ -1603,14 +1663,7 @@ mod tests {
         drop(first);
         // A child forked by a parallel test can hold a copy of the descriptor until it
         // execs, so the release may take a moment to show
-        let mut relocked = try_lock_setup(&path);
-        for _ in 0..200 {
-            if relocked.is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            relocked = try_lock_setup(&path);
-        }
+        let relocked = lock_setup_waiting(&path, std::time::Duration::from_secs(5));
         assert!(relocked.is_ok());
         drop(relocked);
 
@@ -1620,6 +1673,36 @@ mod tests {
         assert!(try_lock_setup(&link).is_err());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_setup_lock_waits_for_a_short_lived_holder_and_then_gives_up() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typesuggest_lockwait_{}", unique_id));
+        let path = dir.join("state/typesuggest/setup.lock");
+        let held = try_lock_setup(&path).unwrap();
+
+        // Released shortly after: the waiting caller gets the lock
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let got = lock_setup_waiting(&path, std::time::Duration::from_secs(5));
+        assert!(got.is_ok(), "{:?}", got.err());
+        assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+        releaser.join().unwrap();
+
+        // Still held when the wait is over: busy, after about the wait
+        let started = std::time::Instant::now();
+        let err = lock_setup_waiting(&path, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("another TypeSuggest setup or uninstall is running"));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        drop(got);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2275,6 +2358,55 @@ mod tests {
         let dead = fake_systemctl(&f.dir, "dead", "#!/bin/sh\nexit 1\n");
         assert!(f.clear(&dead).is_err());
         assert_eq!(f.files_left(), 2);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn test_service_start_and_stop_are_gated_by_the_unit_entitlement() {
+        let f = ClearFixture::new("svc_ctl");
+        let manager = |name: &str, fragment: &str, drop_ins: &str| {
+            fake_manager(&f.dir, name, fragment, drop_ins, &f.log)
+        };
+        let unit = f.unit.to_string_lossy().into_owned();
+
+        // A unit of the user's own, and a drop-in on ours: no systemctl state change at all
+        f.custom_unit();
+        let custom = manager("custom", &unit, "");
+        for start in [true, false] {
+            let err = service_control_with(&custom, &f.config, &f.owned_file, start)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("custom typesuggest.service"), "{}", err);
+        }
+        f.own_unit();
+        let with_drop_in = manager("dropin", &unit, "/x/override.conf");
+        for start in [true, false] {
+            let err = service_control_with(&with_drop_in, &f.config, &f.owned_file, start)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("drop-ins"), "{}", err);
+        }
+        let elsewhere = manager("else", "/etc/systemd/user/typesuggest.service", "");
+        assert!(service_control_with(&elsewhere, &f.config, &f.owned_file, false).is_err());
+        let unreachable = fake_systemctl(&f.dir, "dead", "#!/bin/sh\nexit 1\n");
+        assert!(service_control_with(&unreachable, &f.config, &f.owned_file, true).is_err());
+        assert!(
+            mutating_calls(&f.log).is_empty(),
+            "{:?}",
+            mutating_calls(&f.log)
+        );
+
+        // Our own unit: the call is made
+        let ours = manager("ours", &unit, "");
+        service_control_with(&ours, &f.config, &f.owned_file, true).unwrap();
+        service_control_with(&ours, &f.config, &f.owned_file, false).unwrap();
+        assert_eq!(
+            mutating_calls(&f.log),
+            [
+                "--user start typesuggest.service",
+                "--user stop typesuggest.service"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 

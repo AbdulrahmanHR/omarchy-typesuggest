@@ -96,6 +96,7 @@ if ((!quick)); then
 fi
 check "unit tests" cargo test --locked --lib --bins
 check "behaviour tests" cargo test --locked --test behaviour
+check "command line tests" cargo test --locked --test cli
 check "versions match" versions_match
 check "manifest.json is valid JSON" manifest_is_json
 check "plugin scripts" scripts_parse
