@@ -22,16 +22,53 @@ const PACKAGED_SERVICE_UNIT: &str = "/usr/lib/systemd/user/typesuggest.service";
 /// The unit for this binary: the packaged one points at /usr/bin; a manual install (e.g. into
 /// ~/.local/bin) gets ExecStart pointed at wherever this executable actually is
 fn service_unit_for(exe: &Path) -> String {
+    render_unit(DEFAULT_SERVICE_UNIT, exe)
+}
+
+fn render_unit(template: &str, exe: &Path) -> String {
     let exe = exe.to_string_lossy();
     let exec = if exe.contains(char::is_whitespace) {
         format!("\"{}\"", exe)
     } else {
         exe.into_owned()
     };
-    DEFAULT_SERVICE_UNIT.replace(
+    template.replace(
         "ExecStart=/usr/bin/typesuggest",
         &format!("ExecStart={}", exec),
     )
+}
+
+/// Every unit template TypeSuggest has generated a user unit from. The bundled one has not changed
+/// since 1.0.0 (checked in git history); if it ever does, keep the old text here so units written
+/// by earlier versions are still recognised.
+const UNIT_TEMPLATES: [&str; 1] = [DEFAULT_SERVICE_UNIT];
+
+/// The ExecStart targets a TypeSuggest-written user unit can have: the packaged path, the
+/// ~/.local/bin install (absolute, and with systemd's %h specifier, as written by earlier
+/// development builds), and this very executable
+fn unit_exec_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("/usr/bin/typesuggest"),
+        PathBuf::from("%h/.local/bin/typesuggest"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/bin/typesuggest"));
+    }
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+        candidates.push(exe);
+    }
+    candidates
+}
+
+/// Whether `content` is, byte for byte, a unit TypeSuggest itself generates (or has generated).
+/// A file equal to our own output has nothing the user wrote in it, so treating it as ours can
+/// never lose or misattribute anything of theirs.
+fn is_generated_unit(content: &[u8], candidates: &[PathBuf]) -> bool {
+    UNIT_TEMPLATES.iter().any(|template| {
+        candidates
+            .iter()
+            .any(|exe| render_unit(template, exe).as_bytes() == content)
+    })
 }
 
 /// Make sure a `typesuggest.service` exists: the packaged one, or else a user unit in
@@ -141,11 +178,108 @@ fn user_systemctl(program: &str, args: &[&str]) -> Result<(), Box<dyn std::error
     }
 }
 
+/// Where systemd loads typesuggest.service from: (FragmentPath, DropInPaths). Both are empty
+/// when there is no such unit. A manager that cannot be queried is an error, not "no unit".
+fn query_unit_source(systemctl: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let out = std::process::Command::new(systemctl)
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "FragmentPath",
+            "-p",
+            "DropInPaths",
+            "-p",
+            "LoadState",
+            "--",
+            "typesuggest.service",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run {}: {}", systemctl, e))?;
+    if !out.status.success() {
+        return Err(
+            "cannot query typesuggest.service: the systemd user manager did not answer".into(),
+        );
+    }
+    let (mut load, mut fragment, mut drop_ins) = (None, String::new(), String::new());
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        match line.split_once('=') {
+            Some(("LoadState", v)) => load = Some(v.to_string()),
+            Some(("FragmentPath", v)) => fragment = v.trim().to_string(),
+            Some(("DropInPaths", v)) => drop_ins = v.trim().to_string(),
+            _ => {}
+        }
+    }
+    if load.is_none() {
+        return Err("cannot query typesuggest.service: systemctl gave no unit state".into());
+    }
+    Ok((fragment, drop_ins))
+}
+
+/// TypeSuggest may manage typesuggest.service (enable, start, stop, restart, disable) only if
+/// it is (a) the packaged unit, (b) the user unit TypeSuggest created, recorded in owned-files
+/// with the SHA-256 it still has, or (c) not there yet, so that one is created. Any other
+/// unit, or any drop-in (which can change what the unit runs), belongs to the user: refuse.
+fn check_unit_entitlement(
+    systemctl: &str,
+    config_dir: &Path,
+    owned_file: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (fragment, drop_ins) = query_unit_source(systemctl)?;
+    let user_unit = config_dir
+        .join("systemd")
+        .join("user")
+        .join("typesuggest.service");
+    let custom = |what: String| -> Result<(), Box<dyn std::error::Error>> {
+        Err(format!(
+            "a custom typesuggest.service exists ({}); TypeSuggest will not manage it. \
+             Remove or rename it (and any typesuggest.service.d drop-ins) to let TypeSuggest set up its own",
+            what
+        )
+        .into())
+    };
+    if !drop_ins.is_empty() {
+        return custom(format!("drop-ins: {}", drop_ins));
+    }
+    if user_unit.symlink_metadata().is_ok() {
+        let loaded_elsewhere = !fragment.is_empty() && Path::new(&fragment) != user_unit;
+        if loaded_elsewhere {
+            return custom(user_unit.display().to_string());
+        }
+        if !owned::file_matches_record(owned_file, "systemd-unit", &user_unit) {
+            // A unit written before ownership records existed: ours if, and only if, it is
+            // exactly what TypeSuggest generates. Record it so later steps know it is ours.
+            let regular = user_unit
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file());
+            let content = if regular {
+                std::fs::read(&user_unit).ok()
+            } else {
+                None
+            };
+            match content {
+                Some(content) if is_generated_unit(&content, &unit_exec_candidates()) => {
+                    owned::set_owned_record(
+                        owned_file,
+                        "systemd-unit",
+                        Some((&owned::sha256_hex(&content), &user_unit)),
+                    )?;
+                }
+                _ => return custom(user_unit.display().to_string()),
+            }
+        }
+    } else if !fragment.is_empty() && fragment != PACKAGED_SERVICE_UNIT {
+        return custom(fragment);
+    }
+    Ok(())
+}
+
 fn enable_autostart_with(
     systemctl: &str,
     config_dir: &Path,
     owned_file: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_unit_entitlement(systemctl, config_dir, owned_file)?;
     let _service_file = ensure_systemd_service(config_dir, owned_file)?;
     user_systemctl(systemctl, &["daemon-reload"])?;
     user_systemctl(systemctl, &["enable", "typesuggest.service"])?;
@@ -208,9 +342,20 @@ fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>>
     enable_autostart_with("systemctl", config_dir, &owned_file)
 }
 
-fn disable_autostart() -> Result<(), Box<dyn std::error::Error>> {
+fn disable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let _lock = lock_setup()?;
-    user_systemctl("systemctl", &["disable", "typesuggest.service"])?;
+    let owned_file =
+        owned::owned_files_path().ok_or("Cannot locate the state directory: HOME is not set")?;
+    disable_autostart_with("systemctl", config_dir, &owned_file)
+}
+
+fn disable_autostart_with(
+    systemctl: &str,
+    config_dir: &Path,
+    owned_file: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_unit_entitlement(systemctl, config_dir, owned_file)?;
+    user_systemctl(systemctl, &["disable", "typesuggest.service"])?;
     println!("Autostart disabled: typesuggest will not start automatically on login.");
     Ok(())
 }
@@ -271,17 +416,24 @@ fn service_is_running(systemctl: &str) -> Result<bool, Box<dyn std::error::Error
 
 fn toggle_service(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let _lock = lock_setup()?;
-    let is_active = service_is_running("systemctl")?;
+    let owned_file =
+        owned::owned_files_path().ok_or("Cannot locate the state directory: HOME is not set")?;
+    toggle_service_with("systemctl", config_dir, &owned_file)
+}
 
-    if is_active {
-        user_systemctl("systemctl", &["stop", "typesuggest.service"])?;
+fn toggle_service_with(
+    systemctl: &str,
+    config_dir: &Path,
+    owned_file: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_unit_entitlement(systemctl, config_dir, owned_file)?;
+    if service_is_running(systemctl)? {
+        user_systemctl(systemctl, &["stop", "typesuggest.service"])?;
         println!("typesuggest service stopped.");
     } else {
-        let owned_file = owned::owned_files_path()
-            .ok_or("Cannot locate the state directory: HOME is not set")?;
-        ensure_systemd_service(config_dir, &owned_file)?;
-        user_systemctl("systemctl", &["daemon-reload"])?;
-        user_systemctl("systemctl", &["start", "typesuggest.service"])?;
+        ensure_systemd_service(config_dir, owned_file)?;
+        user_systemctl(systemctl, &["daemon-reload"])?;
+        user_systemctl(systemctl, &["start", "typesuggest.service"])?;
         println!("typesuggest service started.");
     }
     Ok(())
@@ -401,7 +553,15 @@ fn print_help() {
     println!("      the one under the mouse is highlighted (hover_highlight)");
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    // One plain line on stderr (the panel shows the last line of it) and exit status 1
+    if let Err(e) = run() {
+        eprintln!("typesuggest: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config_dir =
         dirs_config_dir().ok_or("Cannot locate the config directory: HOME is not set")?;
     let app_config_dir = config_dir.join("typesuggest");
@@ -443,7 +603,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--disable-autostart" | "--autostart-disable" => {
-                disable_autostart()?;
+                disable_autostart(&config_dir)?;
                 return Ok(());
             }
             "--status" | "--autostart-status" | "status" => {
@@ -463,7 +623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return Ok(());
                         }
                         "disable" => {
-                            disable_autostart()?;
+                            disable_autostart(&config_dir)?;
                             return Ok(());
                         }
                         "status" => {
@@ -490,7 +650,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                     "disable" => {
-                        disable_autostart()?;
+                        disable_autostart(&config_dir)?;
                         return Ok(());
                     }
                     "status" => {
@@ -1124,18 +1284,25 @@ mod tests {
         let ok = fake_systemctl(
             &temp_dir,
             "ok",
-            &format!("#!/bin/sh\necho \"$@\" >>'{}'\nexit 0\n", log.display()),
+            &format!(
+                "#!/bin/sh\necho \"$@\" >>'{}'\n[ \"$2\" = show ] && echo LoadState=not-found\nexit 0\n",
+                log.display()
+            ),
         );
         // Fails only for `enable`; daemon-reload succeeds
         let enable_fails = fake_systemctl(
             &temp_dir,
             "enable-fails",
             &format!(
-                "#!/bin/sh\necho \"$@\" >>'{}'\n[ \"$2\" = enable ] && exit 1\nexit 0\n",
+                "#!/bin/sh\necho \"$@\" >>'{}'\n[ \"$2\" = show ] && echo LoadState=not-found\n[ \"$2\" = enable ] && exit 1\nexit 0\n",
                 log.display()
             ),
         );
-        let daemon_reload_fails = fake_systemctl(&temp_dir, "reload-fails", "#!/bin/sh\nexit 1\n");
+        let daemon_reload_fails = fake_systemctl(
+            &temp_dir,
+            "reload-fails",
+            "#!/bin/sh\n[ \"$2\" = show ] && { echo LoadState=not-found; exit 0; }\nexit 1\n",
+        );
         let missing = temp_dir
             .join("no-such-systemctl")
             .to_string_lossy()
@@ -1314,5 +1481,224 @@ mod tests {
         ensure_systemd_service(&temp_dir, &owned_file).unwrap();
         assert!(!owned_file.exists());
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A stand-in for systemctl that reports typesuggest.service as loaded from `fragment`
+    /// (empty: no such unit) with `drop_ins`, and logs every call to `log`
+    fn fake_manager(dir: &Path, name: &str, fragment: &str, drop_ins: &str, log: &Path) -> String {
+        fake_systemctl(
+            dir,
+            name,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >>'{}'\nif [ \"$2\" = show ]; then\n\
+                 echo LoadState=loaded\necho FragmentPath={}\necho DropInPaths={}\nexit 0\nfi\n\
+                 [ \"$2\" = is-active ] && {{ echo inactive; exit 3; }}\nexit 0\n",
+                log.display(),
+                fragment,
+                drop_ins
+            ),
+        )
+    }
+
+    fn mutating_calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                [
+                    "enable",
+                    "disable",
+                    "start",
+                    "stop",
+                    "restart",
+                    "daemon-reload",
+                ]
+                .iter()
+                .any(|verb| l.starts_with(&format!("--user {}", verb)))
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn test_custom_unit_is_never_managed() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typesuggest_custom_{}", unique_id));
+        let config = dir.join("config");
+        let owned_file = dir.join("state").join("owned-files");
+        let service_dir = config.join("systemd").join("user");
+        let unit = service_dir.join("typesuggest.service");
+        std::fs::create_dir_all(&service_dir).unwrap();
+        let log = dir.join("calls.log");
+        let user_loaded = fake_manager(&dir, "user", &unit.to_string_lossy(), "", &log);
+
+        // A user unit nobody recorded (a custom one): enable, disable and toggle all refuse
+        std::fs::write(&unit, "[Service]\nExecStart=/bin/true\n").unwrap();
+        for result in [
+            enable_autostart_with(&user_loaded, &config, &owned_file),
+            disable_autostart_with(&user_loaded, &config, &owned_file),
+            toggle_service_with(&user_loaded, &config, &owned_file),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("custom typesuggest.service"), "{}", err);
+        }
+        assert!(
+            mutating_calls(&log).is_empty(),
+            "{:?}",
+            mutating_calls(&log)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&unit).unwrap(),
+            "[Service]\nExecStart=/bin/true\n"
+        );
+
+        // A recorded unit whose content changed since is the user's now
+        let content = "[Unit]\nDescription=ours\n";
+        std::fs::write(&unit, content).unwrap();
+        owned::set_owned_record(
+            &owned_file,
+            "systemd-unit",
+            Some((&owned::sha256_hex(content.as_bytes()), &unit)),
+        )
+        .unwrap();
+        assert!(enable_autostart_with(&user_loaded, &config, &owned_file).is_ok());
+        assert!(!mutating_calls(&log).is_empty());
+        std::fs::write(&unit, "[Unit]\nDescription=edited\n").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        assert!(enable_autostart_with(&user_loaded, &config, &owned_file).is_err());
+        assert!(mutating_calls(&log).is_empty());
+
+        // The recorded unit is also refused if systemd loads typesuggest.service from elsewhere
+        std::fs::write(&unit, content).unwrap();
+        let elsewhere = fake_manager(
+            &dir,
+            "else",
+            "/etc/systemd/user/typesuggest.service",
+            "",
+            &log,
+        );
+        assert!(enable_autostart_with(&elsewhere, &config, &owned_file).is_err());
+
+        // A drop-in can change what the unit runs: refused, even for our own unit
+        let drop_in = "/home/me/.config/systemd/user/typesuggest.service.d/override.conf";
+        let with_drop_in = fake_manager(&dir, "dropin", &unit.to_string_lossy(), drop_in, &log);
+        let err = enable_autostart_with(&with_drop_in, &config, &owned_file).unwrap_err();
+        assert!(err.to_string().contains("drop-ins"));
+
+        // Nothing created by an unmanaged unit: no record appears for a refused user unit
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_packaged_or_missing_unit_is_managed() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typesuggest_managed_{}", unique_id));
+        let config = dir.join("config");
+        let owned_file = dir.join("state").join("owned-files");
+        std::fs::create_dir_all(&config).unwrap();
+        let log = dir.join("calls.log");
+
+        let packaged = fake_manager(&dir, "packaged", PACKAGED_SERVICE_UNIT, "", &log);
+        assert!(check_unit_entitlement(&packaged, &config, &owned_file).is_ok());
+        assert!(toggle_service_with(&packaged, &config, &owned_file).is_ok());
+        assert!(
+            mutating_calls(&log)
+                .iter()
+                .any(|c| c == "--user start typesuggest.service")
+        );
+
+        let none = fake_manager(&dir, "none", "", "", &log);
+        assert!(check_unit_entitlement(&none, &config, &owned_file).is_ok());
+
+        // A unit from another location (e.g. /etc) is custom
+        let etc = fake_manager(
+            &dir,
+            "etc",
+            "/etc/systemd/user/typesuggest.service",
+            "",
+            &log,
+        );
+        assert!(check_unit_entitlement(&etc, &config, &owned_file).is_err());
+
+        // An unanswered query is an error, never "no unit"
+        let broken = fake_systemctl(&dir, "broken", "#!/bin/sh\nexit 1\n");
+        assert!(check_unit_entitlement(&broken, &config, &owned_file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unit_written_before_ownership_records_is_adopted_only_if_ours() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typesuggest_legacy_{}", unique_id));
+        let config = dir.join("config");
+        let owned_file = dir.join("state").join("owned-files");
+        let service_dir = config.join("systemd").join("user");
+        let unit = service_dir.join("typesuggest.service");
+        std::fs::create_dir_all(&service_dir).unwrap();
+        let log = dir.join("calls.log");
+        let manager = fake_manager(&dir, "user", &unit.to_string_lossy(), "", &log);
+
+        // A real unit from an installation that predates ownership records (%h ExecStart)
+        let legacy = include_str!("../tests/fixtures/legacy-home-relative.service");
+        let renderings = [
+            legacy.to_string(),
+            service_unit_for(Path::new("/usr/bin/typesuggest")),
+            service_unit_for(Path::new("/home/me/.local/bin/typesuggest")),
+            service_unit_for(&std::env::current_exe().unwrap().canonicalize().unwrap()),
+        ];
+        for (i, content) in renderings.iter().enumerate() {
+            let content = if i == 2 {
+                // The ~/.local/bin form is recognised for this user's HOME
+                let home = std::env::var("HOME").unwrap();
+                service_unit_for(&Path::new(&home).join(".local/bin/typesuggest"))
+            } else {
+                content.clone()
+            };
+            std::fs::write(&unit, &content).unwrap();
+            let _ = std::fs::remove_file(&owned_file);
+            let _ = std::fs::remove_file(&log);
+            check_unit_entitlement(&manager, &config, &owned_file)
+                .unwrap_or_else(|e| panic!("rendering {} refused: {}", i, e));
+            assert_eq!(
+                std::fs::read_to_string(&owned_file).unwrap(),
+                format!(
+                    "systemd-unit {} {}\n",
+                    owned::sha256_hex(content.as_bytes()),
+                    unit.display()
+                )
+            );
+            // Now it is an ordinary recorded unit: the commands work
+            assert!(toggle_service_with(&manager, &config, &owned_file).is_ok());
+            assert!(!mutating_calls(&log).is_empty());
+        }
+
+        // One byte different, a line added, or a trailing newline lost: the user's, refused
+        for tampered in [
+            legacy.replacen("Restart=always", "Restart=on-failure", 1),
+            format!("{}# mine\n", legacy),
+            legacy.trim_end().to_string(),
+            legacy.replace("%h/.local/bin/typesuggest", "/opt/other/typesuggest"),
+        ] {
+            std::fs::write(&unit, &tampered).unwrap();
+            let _ = std::fs::remove_file(&owned_file);
+            let _ = std::fs::remove_file(&log);
+            let err = enable_autostart_with(&manager, &config, &owned_file).unwrap_err();
+            assert!(err.to_string().contains("custom typesuggest.service"));
+            assert!(mutating_calls(&log).is_empty());
+            assert!(
+                !owned_file.exists(),
+                "nothing is recorded for a refused unit"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

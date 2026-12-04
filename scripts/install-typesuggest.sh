@@ -55,6 +55,8 @@ typesuggest_restarted=false
 binary_restored=false
 binary_restore_failed=false
 installed_binary_sha=""
+service_ops=()
+packaged_unit="/usr/lib/systemd/user/typesuggest.service"
 binary_replaced=false
 
 run() {
@@ -416,109 +418,83 @@ rollback() {
   return "$status"
 }
 
+# Journal of the service operations setup is about to perform, one "unit:operation" per
+# entry, written before each one runs (a command that failed may still have changed
+# part of the state). Rollback only touches units that appear in it.
+journal() {
+  service_ops+=("$1:$2")
+}
+
+journaled() {
+  local op
+  for op in "${service_ops[@]}"; do
+    [[ $op == "$1:$2" ]] && return 0
+  done
+  return 1
+}
+
+# Undoes what the journal says was attempted on one unit, comparing with the
+# snapshot taken before setup: the enabled state only if setup tried to change it,
+# the running state only if setup tried to start, stop or restart it.
+# $1 journal name, $2 unit, $3/$4 was enabled/active
+restore_unit() {
+  local name=$1 svc=$2 was_enabled=$3 was_active=$4
+  local touched_enable=false touched_active=false op
+  for op in enable disable; do journaled "$name" "$op" && touched_enable=true; done
+  for op in start stop restart; do journaled "$name" "$op" && touched_active=true; done
+  if ! query_unit "$svc"; then
+    restore_failures+=("query $svc (the systemd user manager did not answer)")
+    return
+  fi
+  local now_enabled=$unit_enabled now_active=$unit_running
+  if $touched_enable && [[ $now_enabled != "$was_enabled" ]]; then
+    if $was_enabled; then
+      run systemctl --user enable "$svc" || restore_failures+=("re-enable $svc")
+    else
+      run systemctl --user disable "$svc" || restore_failures+=("disable $svc")
+    fi
+  fi
+  if $touched_active; then
+    if $was_active; then
+      # After a restored program the running one must be restarted to pick it up
+      if ! $now_active || { [[ $name == typesuggest ]] && $typesuggest_restarted && $binary_restored; }; then
+        if [[ $name == typesuggest ]]; then
+          run systemctl --user restart "$svc" || restore_failures+=("restart preexisting $svc")
+        else
+          run systemctl --user start "$svc" || restore_failures+=("start $svc")
+        fi
+      fi
+    elif $now_active; then
+      run systemctl --user stop "$svc" || restore_failures+=("stop $svc")
+    fi
+  fi
+}
+
 restore_services() {
   if ! $rollback_armed; then
     return 0
   fi
   rollback_armed=false
 
-  local restore_failures=()
-  local ts_now_enabled=false ts_now_active=false
-  local fc_now_enabled=false fc_now_active=false
-
-  local ts_known=false fc_known=false
-  if query_unit typesuggest.service; then
-    ts_known=true
-    ts_now_enabled=$unit_enabled
-    ts_now_active=$unit_running
-  fi
-
-  # Restore typesuggest.service first so a non-previously-active unit releases the IME seat before Fcitx5 restarts.
-  if ! $ts_known; then
-    restore_failures+=("query typesuggest.service (the systemd user manager did not answer)")
-  elif ! $typesuggest_was_enabled && ! $typesuggest_was_active; then
-    if $ts_now_enabled && $ts_now_active; then
-      run systemctl --user disable --now typesuggest.service || restore_failures+=("disable/stop typesuggest.service")
-    elif $ts_now_enabled; then
-      run systemctl --user disable typesuggest.service || restore_failures+=("disable typesuggest.service")
-    elif $ts_now_active; then
-      run systemctl --user stop typesuggest.service || restore_failures+=("stop typesuggest.service")
-    fi
-    if ! $had_service_file && [[ -f $service_file && ! -L $service_file ]]; then
-      if owned_file_is_ours "systemd-unit" "$service_file"; then
-        if run rm -f -- "$service_file"; then
-          drop_owned_record "systemd-unit" || restore_failures+=("drop the ownership record of $service_file")
-        else
-          restore_failures+=("remove created $service_file")
-        fi
-        run systemctl --user daemon-reload || restore_failures+=("systemctl --user daemon-reload")
-      else
-        # Not what setup staged (or not recorded): a unit that appeared meanwhile is the user's
-        printf '%sKeeping %s: it is not the unit TypeSuggest setup created.%s\n' "$red" "$service_file" "$reset" >&2
-        drop_owned_record "systemd-unit" || restore_failures+=("drop the stale ownership record of $service_file")
-      fi
-    elif ! $had_service_file && [[ ! -e $service_file && ! -L $service_file ]]; then
-      drop_owned_record "systemd-unit" || restore_failures+=("drop the pending ownership record of $service_file")
-    fi
-  elif $typesuggest_was_enabled && ! $typesuggest_was_active; then
-    if ! $ts_now_enabled; then
-      run systemctl --user enable typesuggest.service || restore_failures+=("re-enable typesuggest.service")
-    fi
-    if $ts_now_active; then
-      run systemctl --user stop typesuggest.service || restore_failures+=("stop typesuggest.service")
-    fi
-  elif ! $typesuggest_was_enabled && $typesuggest_was_active; then
-    if $ts_now_enabled; then
-      run systemctl --user disable typesuggest.service || restore_failures+=("disable typesuggest.service")
-    fi
-    if ! $ts_now_active || { $typesuggest_restarted && $binary_restored; }; then
-      run systemctl --user restart typesuggest.service || restore_failures+=("restart preexisting typesuggest.service")
-    fi
-  else
-    if ! $ts_now_enabled && ! $ts_now_active; then
-      run systemctl --user enable --now typesuggest.service || restore_failures+=("re-enable and start preexisting typesuggest.service")
-    else
-      if ! $ts_now_enabled; then
-        run systemctl --user enable typesuggest.service || restore_failures+=("re-enable preexisting typesuggest.service")
-      fi
-      # The new program may be running; bring the previous one back up
-      if ! $ts_now_active || { $typesuggest_restarted && $binary_restored; }; then
-        run systemctl --user restart typesuggest.service || restore_failures+=("restart preexisting typesuggest.service")
-      fi
-    fi
-  fi
-
-  if query_unit omarchy-fcitx5.service; then
-    fc_known=true
-    fc_now_enabled=$unit_enabled
-    fc_now_active=$unit_running
-  fi
-
-  if ! $fc_known; then
-    restore_failures+=("query omarchy-fcitx5.service (the systemd user manager did not answer)")
-  elif $fcitx5_was_enabled && $fcitx5_was_active; then
-    if ! $fc_now_enabled && ! $fc_now_active; then
-      run systemctl --user enable --now omarchy-fcitx5.service || restore_failures+=("enable and start omarchy-fcitx5.service")
-    elif ! $fc_now_enabled; then
-      run systemctl --user enable omarchy-fcitx5.service || restore_failures+=("enable omarchy-fcitx5.service")
-    elif ! $fc_now_active; then
-      run systemctl --user start omarchy-fcitx5.service || restore_failures+=("start omarchy-fcitx5.service")
-    fi
-  elif $fcitx5_was_enabled && ! $fcitx5_was_active; then
-    if ! $fc_now_enabled; then
-      run systemctl --user enable omarchy-fcitx5.service || restore_failures+=("enable omarchy-fcitx5.service")
-    fi
-    if $fc_now_active; then
-      run systemctl --user stop omarchy-fcitx5.service || restore_failures+=("stop omarchy-fcitx5.service")
-    fi
-  elif ! $fcitx5_was_enabled && $fcitx5_was_active; then
-    if $fc_now_enabled; then
-      run systemctl --user disable omarchy-fcitx5.service || restore_failures+=("disable omarchy-fcitx5.service")
-    fi
-    if ! $fc_now_active; then
-      run systemctl --user start omarchy-fcitx5.service || restore_failures+=("start omarchy-fcitx5.service")
-    fi
-  fi
+  restore_failures=()
+  # Newest operation first: units in reverse order of first being touched. This
+  # releases the input method seat (typesuggest) before Fcitx5 is started again.
+  local i unit units=()
+  for ((i = ${#service_ops[@]} - 1; i >= 0; i--)); do
+    unit=${service_ops[i]%%:*}
+    [[ " ${units[*]:-} " == *" $unit "* ]] || units+=("$unit")
+  done
+  for unit in "${units[@]:-}"; do
+    case $unit in
+      typesuggest)
+        restore_unit typesuggest typesuggest.service "$typesuggest_was_enabled" "$typesuggest_was_active"
+        remove_created_unit
+        ;;
+      fcitx5)
+        restore_unit fcitx5 omarchy-fcitx5.service "$fcitx5_was_enabled" "$fcitx5_was_active"
+        ;;
+    esac
+  done
 
   if ((${#restore_failures[@]})); then
     local item
@@ -529,6 +505,28 @@ restore_services() {
     return 1
   fi
   return 0
+}
+
+# A unit file the program created during this run is removed only if it is provably
+# ours: recorded in owned-files with the SHA-256 it still has. Anything else is the
+# user's and stays.
+remove_created_unit() {
+  $had_service_file && return 0
+  if [[ -f $service_file && ! -L $service_file ]]; then
+    if owned_file_is_ours "systemd-unit" "$service_file"; then
+      if run rm -f -- "$service_file"; then
+        drop_owned_record "systemd-unit" || restore_failures+=("drop the ownership record of $service_file")
+      else
+        restore_failures+=("remove created $service_file")
+      fi
+      run systemctl --user daemon-reload || restore_failures+=("systemctl --user daemon-reload")
+    else
+      printf '%sKeeping %s: it is not the unit TypeSuggest setup created.%s\n' "$red" "$service_file" "$reset" >&2
+      drop_owned_record "systemd-unit" || restore_failures+=("drop the stale ownership record of $service_file")
+    fi
+  elif [[ ! -e $service_file && ! -L $service_file ]]; then
+    drop_owned_record "systemd-unit" || restore_failures+=("drop the pending ownership record of $service_file")
+  fi
 }
 
 cleanup() {
@@ -601,6 +599,76 @@ query_unit omarchy-fcitx5.service ||
 fcitx5_was_enabled=$unit_enabled
 fcitx5_was_active=$unit_running
 
+# Setup manages typesuggest.service only if it is the packaged unit, the user unit
+# setup created (recorded in owned-files with the SHA-256 it still has), or does not
+# exist yet (the program then creates and records one). A drop-in
+# (typesuggest.service.d) can change what the unit runs, so it counts as custom.
+# The unit TypeSuggest generates: the bundled template (unchanged since 1.0.0; if it
+# ever changes, keep the old text too so units from earlier versions stay
+# recognised) with ExecStart pointing at the program.
+unit_template="$plugin_dir/typesuggest/typesuggest.service"
+render_unit() {
+  local line exec=$1
+  [[ $exec == *[[:space:]]* ]] && exec="\"$exec\""
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == "ExecStart=/usr/bin/typesuggest" ]]; then
+      printf 'ExecStart=%s\n' "$exec"
+    else
+      printf '%s\n' "$line"
+    fi
+  done <"$unit_template"
+}
+
+# A user unit from before ownership records existed is ours if, and only if, its
+# bytes equal a unit TypeSuggest generates for one of the paths it has used: the
+# packaged and ~/.local/bin programs (also with systemd's %h) and this install's.
+# A file equal to our own output has nothing the user wrote in it.
+unit_is_generated() {
+  local sha cand
+  [[ -f $unit_template && -f $1 && ! -L $1 ]] || return 1
+  sha="$(sha256sum -- "$1" | cut -d' ' -f1)"
+  for cand in "$target" "$(readlink -f -- "$target" 2>/dev/null || true)" "$HOME/.local/bin/typesuggest" /usr/bin/typesuggest '%h/.local/bin/typesuggest'; do
+    [[ -n $cand ]] || continue
+    [[ "$(render_unit "$cand" | sha256sum | cut -d' ' -f1)" == "$sha" ]] && return 0
+  done
+  return 1
+}
+
+check_unit_entitlement() {
+  local out key val load="" frag="" dropins="" why=""
+  out="$(systemctl --user show -p FragmentPath -p DropInPaths -p LoadState -- typesuggest.service 2>/dev/null)" ||
+    fail "Cannot query the systemd user manager (typesuggest.service). Nothing was changed."
+  while IFS== read -r key val; do
+    case $key in
+      LoadState) load=$val ;;
+      FragmentPath) frag=$val ;;
+      DropInPaths) dropins=$val ;;
+    esac
+  done <<<"$out"
+  [[ -n $load ]] || fail "Cannot query the systemd user manager (typesuggest.service). Nothing was changed."
+  if [[ -n $dropins ]]; then
+    why="drop-ins: $dropins"
+  elif [[ -e $service_file || -L $service_file ]]; then
+    if [[ -n $frag && $frag != "$service_file" ]]; then
+      why="$service_file"
+    elif ! owned_file_is_ours "systemd-unit" "$service_file"; then
+      if unit_is_generated "$service_file"; then
+        printf '%s%s: written by TypeSuggest before ownership records existed; recording it%s\n' "$dim" "$(tidy "$service_file")" "$reset"
+        record_owned_file "systemd-unit" "$service_file" ||
+          fail "Could not record $(tidy "$service_file"). Nothing was changed."
+      else
+        why="$service_file"
+      fi
+    fi
+  elif [[ -n $frag && $frag != "$packaged_unit" ]]; then
+    why="$frag"
+  fi
+  if [[ -n $why ]]; then
+    fail "A custom typesuggest.service exists ($why). TypeSuggest setup will not manage it. Remove or rename it (and any typesuggest.service.d drop-ins), or set TypeSuggest up with your own unit yourself, then run this again. Nothing was changed."
+  fi
+}
+check_unit_entitlement
+
 step "1/4 Downloading TypeSuggest $version"
 tmp="$(mktemp -d)"
 trap cleanup EXIT
@@ -618,10 +686,14 @@ step "2/4 Turning off Fcitx5"
 rollback_armed=true
 fcitx5_stop_ok=true
 if $fcitx5_was_enabled && $fcitx5_was_active; then
+  journal fcitx5 disable
+  journal fcitx5 stop
   run systemctl --user disable --now omarchy-fcitx5.service || fcitx5_stop_ok=false
 elif $fcitx5_was_enabled; then
+  journal fcitx5 disable
   run systemctl --user disable omarchy-fcitx5.service || fcitx5_stop_ok=false
 elif $fcitx5_was_active; then
+  journal fcitx5 stop
   run systemctl --user stop omarchy-fcitx5.service || fcitx5_stop_ok=false
 else
   echo "Fcitx5 is not running; nothing to turn off."
@@ -638,8 +710,9 @@ step "3/4 Starting TypeSuggest"
 # If there is no unit, the program creates one and records it (pending, then final)
 # in owned-files itself. This script holds the setup lock; tell the program so it
 # does not wait on it
+journal typesuggest enable
 if ! TYPESUGGEST_SETUP_LOCK_HELD=1 run "$target" --enable-autostart ||
-  ! { typesuggest_restarted=true; run systemctl --user restart typesuggest; } ||
+  ! { typesuggest_restarted=true; journal typesuggest restart; run systemctl --user restart typesuggest; } ||
   ! { sleep 2 && query_unit typesuggest.service && $unit_running && $unit_enabled; }; then
   printf '%sTypeSuggest is not running and enabled.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
   echo "If it says \"Input method unavailable\", another input method is still running."

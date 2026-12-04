@@ -85,6 +85,33 @@ pub fn set_owned_record(
     Ok(())
 }
 
+/// Whether `owned_file` has a record of `kind` for `path` (final `<sha>` or `pending:<sha>`) and
+/// `path` is a regular file (not a symlink) whose current SHA-256 equals that sha. Only such a
+/// file is known to be the one TypeSuggest wrote.
+pub fn file_matches_record(owned_file: &Path, kind: &str, path: &Path) -> bool {
+    let is_regular = path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file());
+    if !is_regular {
+        return false;
+    }
+    let Ok(records) = std::fs::read_to_string(owned_file) else {
+        return false;
+    };
+    let path_text = path.display().to_string();
+    for line in records.lines() {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(k), Some(sha), Some(p)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if k == kind && p == path_text {
+            let sha = sha.strip_prefix("pending:").unwrap_or(sha);
+            return std::fs::read(path).is_ok_and(|content| sha256_hex(&content) == sha);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
