@@ -127,7 +127,7 @@ panel.
 | Change a setting | `typesuggest --set <key> <value>` with `bar_position`, `bar_scale`, `max_candidates`, `select_key`, `accept_keys`, `tab_accepts_first`, `predict_next_word`, `capitalize_sentences`, `number_select`, `learn`, `typo_correction`, `show_corrections`, `filter_offensive`, `hover_highlight`, `mouse_hides_bar` or `theme` |
 | Turn on | `typesuggest --enable-autostart`, then `systemctl --user start typesuggest` |
 | Turn off | `systemctl --user stop typesuggest`, then `typesuggest --disable-autostart` |
-| Clear learned phrases | `typesuggest --clear-learned` (TypeSuggest restarts its service so the daemon forgets them too) |
+| Clear learned phrases | `typesuggest --clear-learned` (stops TypeSuggest's own service, deletes the phrases, starts it again; if a daemon you run yourself is up it refuses with "stop TypeSuggest first") |
 | Open config file | `omarchy-launch-config-editor ~/.config/typesuggest/config.toml` |
 | Install TypeSuggest | `omarchy-launch-floating-terminal-with-presentation "bash <plugin dir>/scripts/install-typesuggest.sh"` |
 

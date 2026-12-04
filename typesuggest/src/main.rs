@@ -453,42 +453,221 @@ fn toggle_service_with(
     Ok(())
 }
 
-/// Restart typesuggest.service after the learned phrases were cleared, so the running program
-/// forgets them. Only if it is a unit TypeSuggest manages: for a custom unit the phrases stay
-/// cleared on disk and the user is told to restart their own service. Returns a note for the
-/// user when the service was not restarted.
-fn restart_after_clearing(systemctl: &str, config_dir: &Path, owned_file: &Path) -> Option<String> {
-    match setup_lock_path() {
-        Some(lock_path) => {
-            restart_after_clearing_with(systemctl, config_dir, owned_file, &lock_path)
-        }
-        None => Some(
-            "typesuggest.service was not restarted (cannot locate the state directory). If \
-             typesuggest is running, restart it yourself to make it forget them."
-                .to_string(),
-        ),
+/// How long Clear learned phrases waits for typesuggest.service to stop. The panel gives a
+/// command 30 seconds.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `ActiveState` systemd reports for typesuggest.service. A manager that does not answer is an
+/// error: an unknown state is never taken for a stopped service.
+fn unit_active_state(systemctl: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let out = std::process::Command::new(systemctl)
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "ActiveState",
+            "--",
+            "typesuggest.service",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run {}: {}", systemctl, e))?;
+    let state = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="))
+        .map(|state| state.trim().to_string());
+    match state {
+        Some(state) if out.status.success() && !state.is_empty() => Ok(state),
+        _ => Err("cannot tell whether typesuggest.service is running".into()),
     }
 }
 
-fn restart_after_clearing_with(
+/// `ActiveState` of a unit with no process left: `inactive`, or `failed` after a bad exit
+fn unit_has_stopped(state: &str) -> bool {
+    matches!(state, "inactive" | "failed")
+}
+
+/// Options that make typesuggest do one thing and exit; any other typesuggest is the daemon
+const ONE_SHOT_OPTIONS: &[&str] = &[
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+    "--enable-autostart",
+    "--autostart-enable",
+    "--disable-autostart",
+    "--autostart-disable",
+    "--status",
+    "--autostart-status",
+    "status",
+    "--toggle",
+    "toggle",
+    "--autostart",
+    "autostart",
+    "--config-json",
+    "--set",
+    "--show-learned",
+    "--clear-learned",
+];
+
+/// Process ids of this user's typesuggest daemons other than this process, found under
+/// `proc_root` (normally /proc) by process name; a one-shot command such as `--status` is not
+/// one. A process whose command line cannot be read counts as a daemon.
+fn running_daemons(proc_root: &Path) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::process::id();
+    let uid = unsafe { libc::geteuid() };
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let dir = entry.path();
+        let Ok(meta) = std::fs::metadata(&dir) else {
+            continue;
+        };
+        if pid == me || meta.uid() != uid {
+            continue;
+        }
+        if std::fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim() == "typesuggest") {
+            let one_shot = std::fs::read(dir.join("cmdline")).is_ok_and(|raw| {
+                raw.split(|b| *b == 0)
+                    .skip(1)
+                    .any(|arg| ONE_SHOT_OPTIONS.iter().any(|o| o.as_bytes() == arg))
+            });
+            if !one_shot {
+                pids.push(pid);
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+/// Where processes are listed: /proc. Debug builds (the test harness) may point
+/// TYPESUGGEST_PROC_ROOT elsewhere; a release build ignores it.
+fn proc_root() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("TYPESUGGEST_PROC_ROOT") {
+        return PathBuf::from(root);
+    }
+    PathBuf::from("/proc")
+}
+
+/// How long to wait for the service to stop; debug builds read TYPESUGGEST_STOP_WAIT_MS
+fn stop_wait() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("TYPESUGGEST_STOP_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    STOP_WAIT
+}
+
+/// What Clear learned phrases did
+struct Cleared {
+    /// There was a learned phrases file, now deleted
+    removed: bool,
+    /// Something the user should know: the service could not be started again
+    note: Option<String>,
+}
+
+/// Clear the learned phrases so that no running process can write them back. A running daemon
+/// holds them in memory and a background saver may have a save queued, so the file is deleted
+/// only once nothing that could write it is left running:
+/// - typesuggest.service, if TypeSuggest manages the unit, is stopped first and `ActiveState`
+///   must read inactive or failed before anything is deleted; it is started again afterwards
+///   if it was running (a failed start leaves the phrases cleared and nothing running);
+/// - a unit of the user's own, or a typesuggest process outside systemd, is never stopped:
+///   if one is running the answer is "stop TypeSuggest first" and nothing is deleted.
+///
+/// Any refusal is an error and leaves the files as they were.
+fn clear_learned_with(
     systemctl: &str,
     config_dir: &Path,
     owned_file: &Path,
     lock_path: &Path,
-) -> Option<String> {
-    let restart = || -> Result<(), Box<dyn std::error::Error>> {
-        let _lock = lock_setup_at(lock_path)?;
-        check_unit_entitlement(systemctl, config_dir, owned_file)?;
-        user_systemctl(systemctl, &["try-restart", "typesuggest.service"])
+    learned: &Path,
+    proc_root: &Path,
+    stop_wait: std::time::Duration,
+) -> Result<Cleared, Box<dyn std::error::Error>> {
+    let _lock = lock_setup_at(lock_path)?;
+    let managed = match check_unit_entitlement(systemctl, config_dir, owned_file) {
+        Ok(()) => true,
+        // A custom unit is the user's own; a manager that does not answer is not an answer
+        Err(_) => {
+            query_unit_source(systemctl)?;
+            false
+        }
     };
-    match restart() {
-        Ok(()) => None,
-        Err(e) => Some(format!(
-            "typesuggest.service was not restarted ({}). If typesuggest is running, restart it \
-             yourself to make it forget them.",
-            e
-        )),
+    let was_running = !unit_has_stopped(&unit_active_state(systemctl)?);
+    if was_running && !managed {
+        return Err(
+            "stop TypeSuggest first: your own typesuggest.service is running; nothing was \
+                    cleared"
+                .into(),
+        );
     }
+    if was_running {
+        user_systemctl(systemctl, &["stop", "--no-block", "typesuggest.service"])
+            .map_err(|_| "could not stop typesuggest.service; nothing was cleared")?;
+        let deadline = std::time::Instant::now() + stop_wait;
+        while !unit_has_stopped(&unit_active_state(systemctl)?) {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "typesuggest.service did not stop within {} s; nothing was cleared",
+                    stop_wait.as_secs()
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let start_again = |note: &mut Option<String>| {
+        if !was_running {
+            return;
+        }
+        let started = check_unit_entitlement(systemctl, config_dir, owned_file)
+            .and_then(|()| user_systemctl(systemctl, &["start", "typesuggest.service"]));
+        if let Err(e) = started {
+            *note = Some(format!(
+                "typesuggest.service was not started again ({}). Start it with: systemctl --user \
+                 start typesuggest.service",
+                e
+            ));
+        }
+    };
+    let mut note = None;
+    let daemons = running_daemons(proc_root);
+    if !daemons.is_empty() {
+        start_again(&mut note);
+        return Err(format!(
+            "stop TypeSuggest first: it runs outside typesuggest.service (process {}); \
+             nothing was cleared",
+            daemons[0]
+        )
+        .into());
+    }
+
+    let _ = std::fs::remove_file(learned.with_extension("tsv.tmp"));
+    let removed = match std::fs::remove_file(learned) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot remove {:?}: {}", learned, e)),
+    };
+    start_again(&mut note);
+    Ok(Cleared {
+        removed: removed?,
+        note,
+    })
 }
 
 fn print_help() {
@@ -776,10 +955,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--clear-learned" => {
                 let user_bigrams_path = app_config_dir.join("user_bigrams.tsv");
-                let _ = std::fs::remove_file(user_bigrams_path.with_extension("tsv.tmp"));
-                if user_bigrams_path.exists() {
-                    std::fs::remove_file(&user_bigrams_path)
-                        .map_err(|e| format!("cannot remove {:?}: {}", user_bigrams_path, e))?;
+                let owned_file = owned::owned_files_path()
+                    .ok_or("Cannot locate the state directory: HOME is not set")?;
+                let lock_path = setup_lock_path()
+                    .ok_or("Cannot locate the state directory: HOME is not set")?;
+                let cleared = clear_learned_with(
+                    "systemctl",
+                    &config_dir,
+                    &owned_file,
+                    &lock_path,
+                    &user_bigrams_path,
+                    &proc_root(),
+                    stop_wait(),
+                )?;
+                if cleared.removed {
                     println!(
                         "Successfully cleared learned user phrases ({:?}).",
                         user_bigrams_path
@@ -787,12 +976,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     println!("No learned phrases file found at {:?}.", user_bigrams_path);
                 }
-                // A running daemon still holds the phrases in memory and would write them back
-                // on the next accepted suggestion
-                let owned_file = owned::owned_files_path()
-                    .ok_or("Cannot locate the state directory: HOME is not set")?;
-                if let Some(note) = restart_after_clearing("systemctl", &config_dir, &owned_file) {
-                    println!("{}", note);
+                if let Some(note) = cleared.note {
+                    eprintln!("{}", note);
                 }
                 return Ok(());
             }
@@ -1750,74 +1935,347 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn test_clear_learned_restarts_only_a_unit_we_manage() {
-        let unique_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("typesuggest_clear_{}", unique_id));
-        let config = dir.join("config");
-        let owned_file = dir.join("state").join("owned-files");
-        let service_dir = config.join("systemd").join("user");
-        let unit = service_dir.join("typesuggest.service");
-        std::fs::create_dir_all(&service_dir).unwrap();
-        let log = dir.join("calls.log");
-        let manager = fake_manager(&dir, "user", &unit.to_string_lossy(), "", &log);
-        let restarts = |log: &Path| {
-            std::fs::read_to_string(log)
-                .unwrap_or_default()
-                .lines()
-                .filter(|l| l.contains("try-restart"))
+    /// A stand-in systemd whose typesuggest.service is loaded from `fragment`. `stop` makes
+    /// `ActiveState` read `after_stop` (instead of inactive) and `start` makes it active, unless
+    /// the script is given another behaviour in `extra`. Starts as `initial`. Calls go to `log`.
+    fn fake_unit_manager(
+        dir: &Path,
+        name: &str,
+        fragment: &str,
+        initial: &str,
+        after_stop: &str,
+        start_fails: bool,
+        log: &Path,
+    ) -> String {
+        let state = dir.join(format!("{}.state", name));
+        std::fs::write(&state, initial).unwrap();
+        fake_systemctl(
+            dir,
+            name,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >>'{log}'\n\
+                 case \"$2\" in\n\
+                 show) case \"$*\" in *ActiveState*) echo ActiveState=$(cat '{state}');; \
+                 *) echo LoadState=loaded; echo FragmentPath={fragment}; echo DropInPaths=;; esac;;\n\
+                 stop) printf %s {after_stop} >'{state}';;\n\
+                 start) {start} ;;\n\
+                 esac\nexit 0\n",
+                log = log.display(),
+                state = state.display(),
+                fragment = fragment,
+                after_stop = after_stop,
+                start = if start_fails {
+                    "exit 1".to_string()
+                } else {
+                    format!("printf active >'{}'", state.display())
+                },
+            ),
+        )
+    }
+
+    struct ClearFixture {
+        dir: PathBuf,
+        config: PathBuf,
+        owned_file: PathBuf,
+        unit: PathBuf,
+        learned: PathBuf,
+        proc_root: PathBuf,
+        log: PathBuf,
+    }
+
+    impl ClearFixture {
+        fn new(name: &str) -> Self {
+            let unique_id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("typesuggest_{}_{}", name, unique_id));
+            let config = dir.join("config");
+            let unit = config.join("systemd/user/typesuggest.service");
+            let learned = config.join("typesuggest/user_bigrams.tsv");
+            let proc_root = dir.join("proc");
+            std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(learned.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&proc_root).unwrap();
+            std::fs::write(&learned, "old\tphrase\t3\n").unwrap();
+            std::fs::write(learned.with_extension("tsv.tmp"), "old\tphrase\t3\n").unwrap();
+            ClearFixture {
+                owned_file: dir.join("state/owned-files"),
+                log: dir.join("calls.log"),
+                dir,
+                config,
+                unit,
+                learned,
+                proc_root,
+            }
+        }
+
+        /// A unit TypeSuggest wrote and recorded: one it manages
+        fn own_unit(&self) {
+            let content = service_unit_for(Path::new("/usr/bin/typesuggest"));
+            std::fs::write(&self.unit, &content).unwrap();
+            owned::set_owned_record(
+                &self.owned_file,
+                "systemd-unit",
+                Some((&owned::sha256_hex(content.as_bytes()), &self.unit)),
+            )
+            .unwrap();
+        }
+
+        fn custom_unit(&self) {
+            std::fs::write(&self.unit, "[Service]\nExecStart=/bin/true\n").unwrap();
+        }
+
+        /// A process `pid` in the stand-in /proc
+        fn process(&self, pid: u32, comm: &str, args: &[&str]) {
+            let dir = self.proc_root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), format!("{}\n", comm)).unwrap();
+            let mut cmdline = String::from("/usr/bin/typesuggest\0");
+            for arg in args {
+                cmdline.push_str(arg);
+                cmdline.push('\0');
+            }
+            std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+        }
+
+        fn clear(&self, manager: &str) -> Result<Cleared, Box<dyn std::error::Error>> {
+            clear_learned_with(
+                manager,
+                &self.config,
+                &self.owned_file,
+                &self.dir.join("state/setup.lock"),
+                &self.learned,
+                &self.proc_root,
+                std::time::Duration::from_millis(300),
+            )
+        }
+
+        fn files_left(&self) -> usize {
+            [&self.learned, &self.learned.with_extension("tsv.tmp")]
+                .iter()
+                .filter(|p| p.exists())
                 .count()
-        };
+        }
+    }
 
-        // A custom unit: no restart, a note that says what to do
-        std::fs::write(&unit, "[Service]\nExecStart=/bin/true\n").unwrap();
-        let note = restart_after_clearing_with(
-            &manager,
-            &config,
-            &owned_file,
-            &dir.join("state").join("setup.lock"),
-        )
-        .unwrap();
-        assert!(note.contains("custom typesuggest.service"), "{}", note);
-        assert!(note.contains("restart it yourself"), "{}", note);
-        assert_eq!(restarts(&log), 0);
-
-        // Our own recorded unit: restarted, nothing to say
-        let content = service_unit_for(Path::new("/usr/bin/typesuggest"));
-        std::fs::write(&unit, &content).unwrap();
-        owned::set_owned_record(
-            &owned_file,
-            "systemd-unit",
-            Some((&owned::sha256_hex(content.as_bytes()), &unit)),
-        )
-        .unwrap();
-        assert!(
-            restart_after_clearing_with(
-                &manager,
-                &config,
-                &owned_file,
-                &dir.join("state").join("setup.lock")
-            )
-            .is_none()
+    #[test]
+    fn test_clear_learned_stops_our_unit_first_then_deletes_then_starts_it() {
+        let f = ClearFixture::new("clear_ours");
+        f.own_unit();
+        let manager = fake_unit_manager(
+            &f.dir,
+            "m",
+            &f.unit.to_string_lossy(),
+            "active",
+            "inactive",
+            false,
+            &f.log,
         );
-        assert_eq!(restarts(&log), 1);
-
-        // A drop-in appearing: refused again
-        let with_drop_in = fake_manager(&dir, "dropin", &unit.to_string_lossy(), "/x/o.conf", &log);
-        assert!(
-            restart_after_clearing_with(
-                &with_drop_in,
-                &config,
-                &owned_file,
-                &dir.join("state").join("setup.lock")
-            )
-            .is_some()
+        let cleared = f.clear(&manager).unwrap();
+        assert!(cleared.removed && cleared.note.is_none());
+        assert_eq!(f.files_left(), 0, "the file and its .tmp are gone");
+        let verbs: Vec<String> = mutating_calls(&f.log);
+        assert_eq!(
+            verbs,
+            [
+                "--user stop --no-block typesuggest.service",
+                "--user start typesuggest.service"
+            ]
         );
-        assert_eq!(restarts(&log), 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        // A unit that was not running is not started
+        std::fs::write(&f.learned, "old\tphrase\t3\n").unwrap();
+        std::fs::remove_file(&f.log).unwrap();
+        let idle = fake_unit_manager(
+            &f.dir,
+            "i",
+            &f.unit.to_string_lossy(),
+            "inactive",
+            "inactive",
+            false,
+            &f.log,
+        );
+        assert!(f.clear(&idle).unwrap().removed);
+        assert!(
+            mutating_calls(&f.log).is_empty(),
+            "{:?}",
+            mutating_calls(&f.log)
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn test_clear_learned_deletes_nothing_when_the_stop_cannot_be_confirmed() {
+        let f = ClearFixture::new("clear_unconfirmed");
+        f.own_unit();
+        // The unit stays "deactivating" after stop
+        let stuck = fake_unit_manager(
+            &f.dir,
+            "stuck",
+            &f.unit.to_string_lossy(),
+            "active",
+            "deactivating",
+            false,
+            &f.log,
+        );
+        let err = f.clear(&stuck).err().expect("must refuse").to_string();
+        assert!(err.contains("did not stop"), "{}", err);
+        assert!(err.contains("nothing was cleared"), "{}", err);
+        assert_eq!(f.files_left(), 2, "nothing may be deleted");
+
+        // The manager stops answering while we wait: also a refusal
+        let silent = fake_systemctl(
+            &f.dir,
+            "silent",
+            &format!(
+                "#!/bin/sh\necho \"$@\" >>'{log}'\ncase \"$*\" in *ActiveState*) \
+                 if grep -q 'stop' '{log}'; then exit 1; fi; echo ActiveState=active;; \
+                 *show*) echo LoadState=loaded; echo FragmentPath={unit}; echo DropInPaths=;; esac\nexit 0\n",
+                log = f.log.display(),
+                unit = f.unit.display()
+            ),
+        );
+        assert!(f.clear(&silent).is_err());
+        assert_eq!(f.files_left(), 2);
+
+        // systemctl stop itself failing
+        let refuses = fake_systemctl(
+            &f.dir,
+            "refuses",
+            &format!(
+                "#!/bin/sh\ncase \"$2\" in stop) exit 1;; show) case \"$*\" in *ActiveState*) echo ActiveState=active;; \
+                 *) echo LoadState=loaded; echo FragmentPath={};; esac;; esac\nexit 0\n",
+                f.unit.display()
+            ),
+        );
+        let err = f.clear(&refuses).err().unwrap().to_string();
+        assert!(err.contains("could not stop"), "{}", err);
+        assert_eq!(f.files_left(), 2);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn test_clear_learned_stays_cleared_when_the_unit_does_not_start_again() {
+        let f = ClearFixture::new("clear_nostart");
+        f.own_unit();
+        let manager = fake_unit_manager(
+            &f.dir,
+            "m",
+            &f.unit.to_string_lossy(),
+            "active",
+            "inactive",
+            true,
+            &f.log,
+        );
+        let cleared = f.clear(&manager).unwrap();
+        assert!(cleared.removed);
+        let note = cleared.note.expect("the failed start is reported");
+        assert!(note.contains("not started again"), "{}", note);
+        assert_eq!(f.files_left(), 0);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn test_clear_learned_never_stops_a_custom_unit_or_a_process_outside_systemd() {
+        let f = ClearFixture::new("clear_custom");
+        f.custom_unit();
+        let running = fake_unit_manager(
+            &f.dir,
+            "r",
+            &f.unit.to_string_lossy(),
+            "active",
+            "inactive",
+            false,
+            &f.log,
+        );
+        let err = f.clear(&running).err().unwrap().to_string();
+        assert!(err.contains("stop TypeSuggest first"), "{}", err);
+        assert_eq!(f.files_left(), 2);
+        assert!(
+            mutating_calls(&f.log).is_empty(),
+            "{:?}",
+            mutating_calls(&f.log)
+        );
+
+        // Custom unit not running, no process: nothing can write the file, so it is cleared
+        let idle = fake_unit_manager(
+            &f.dir,
+            "i",
+            &f.unit.to_string_lossy(),
+            "inactive",
+            "inactive",
+            false,
+            &f.log,
+        );
+        assert!(f.clear(&idle).unwrap().removed);
+        assert_eq!(f.files_left(), 0);
+        assert!(mutating_calls(&f.log).is_empty());
+
+        // A daemon outside systemd: refused whatever the unit says; one-shot commands,
+        // other users' processes and other programs do not count
+        std::fs::write(&f.learned, "old\tphrase\t3\n").unwrap();
+        f.process(4001, "typesuggest", &["--status"]);
+        f.process(4002, "typesuggest", &["--clear-learned"]);
+        f.process(4003, "other", &[]);
+        assert!(f.clear(&idle).is_ok());
+        std::fs::write(&f.learned, "old\tphrase\t3\n").unwrap();
+        f.process(4004, "typesuggest", &["--no-learn", "--bar-scale", "2"]);
+        let err = f.clear(&idle).err().unwrap().to_string();
+        assert!(
+            err.contains("stop TypeSuggest first") && err.contains("4004"),
+            "{}",
+            err
+        );
+        assert_eq!(f.files_left(), 1);
+
+        // The same for a unit we manage that is stopped, with a daemon beside it
+        f.own_unit();
+        let ours_idle = fake_unit_manager(
+            &f.dir,
+            "o",
+            &f.unit.to_string_lossy(),
+            "inactive",
+            "inactive",
+            false,
+            &f.log,
+        );
+        assert!(f.clear(&ours_idle).is_err());
+        assert_eq!(f.files_left(), 1);
+        // ... and one that was running is started again when the clear is refused
+        let ours_running = fake_unit_manager(
+            &f.dir,
+            "or",
+            &f.unit.to_string_lossy(),
+            "active",
+            "inactive",
+            false,
+            &f.log,
+        );
+        assert!(f.clear(&ours_running).is_err());
+        assert_eq!(f.files_left(), 1);
+        assert!(
+            mutating_calls(&f.log)
+                .last()
+                .unwrap()
+                .contains("start typesuggest.service")
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn test_running_daemons_never_counts_this_process() {
+        assert!(!running_daemons(Path::new("/proc")).contains(&std::process::id()));
+        assert!(running_daemons(Path::new("/nonexistent-proc")).is_empty());
+    }
+
+    #[test]
+    fn test_clear_learned_refuses_when_systemd_does_not_answer() {
+        let f = ClearFixture::new("clear_nobus");
+        f.own_unit();
+        let dead = fake_systemctl(&f.dir, "dead", "#!/bin/sh\nexit 1\n");
+        assert!(f.clear(&dead).is_err());
+        assert_eq!(f.files_left(), 2);
+        let _ = std::fs::remove_dir_all(&f.dir);
     }
 
     #[test]

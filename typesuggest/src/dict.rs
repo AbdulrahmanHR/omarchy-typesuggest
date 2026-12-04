@@ -447,6 +447,11 @@ impl Dictionary {
         out
     }
 
+    /// Forget every learned phrase held in memory
+    pub fn clear_user_bigrams(&mut self) {
+        self.user_bigrams.clear();
+    }
+
     /// Save user custom learned bigrams to file securely and atomically
     pub fn save_user_bigrams_file(&self, path: &Path) {
         write_user_bigrams_file(path, &self.user_bigrams_tsv());

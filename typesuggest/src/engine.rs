@@ -277,7 +277,7 @@ pub struct Engine {
     /// When the held key starts repeating in the app; the main loop calls on_repeat_deadline
     pub repeat_deadline: Option<std::time::Instant>,
     /// Background writer for the learned phrases, so the disk sync never delays typing
-    learned_saver: Option<std::sync::mpsc::Sender<(std::path::PathBuf, String)>>,
+    learned_saver: Option<LearnedSaver>,
 }
 
 impl Engine {
@@ -1006,19 +1006,119 @@ impl Engine {
             return;
         };
         let content = self.dict.user_bigrams_tsv();
-        let saver = self.learned_saver.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<(std::path::PathBuf, String)>();
-            std::thread::spawn(move || {
-                while let Ok(mut job) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        job = newer;
+        self.learned_saver
+            .get_or_insert_with(|| LearnedSaver::spawn(write_user_bigrams_file))
+            .save(path, content);
+    }
+
+    /// Forget the learned phrases for good: drop them from memory, discard every save that is
+    /// already queued and delete the file. Nothing written after this call can bring them back.
+    pub fn forget_learned_phrases(&mut self) -> std::io::Result<()> {
+        self.dict.clear_user_bigrams();
+        let Some(path) = self.user_bigrams_path.clone() else {
+            return Ok(());
+        };
+        match &self.learned_saver {
+            Some(saver) => saver.clear(&path),
+            None => remove_learned_files(&path),
+        }
+    }
+}
+
+/// Delete the learned phrases file and the temporary file a save writes first
+fn remove_learned_files(path: &std::path::Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path.with_extension("tsv.tmp"));
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+struct SaveJob {
+    generation: u64,
+    path: std::path::PathBuf,
+    content: String,
+}
+
+enum SaverMessage {
+    Save(SaveJob),
+    /// Answered once every message before it has been dealt with
+    Barrier(std::sync::mpsc::Sender<()>),
+}
+
+/// The background writer of the learned phrases. A save is tagged with the generation current
+/// when it was queued, and the writer writes only while holding the generation lock and only
+/// if the generation has not changed. `clear` bumps the generation and deletes the files under
+/// the same lock, so a save queued before a clear is dropped and one in flight finishes before
+/// the files are deleted: after `clear` returns the old phrases cannot be written again.
+pub struct LearnedSaver {
+    sender: std::sync::mpsc::Sender<SaverMessage>,
+    generation: std::sync::Arc<std::sync::Mutex<u64>>,
+}
+
+impl LearnedSaver {
+    /// Start the writer thread; `write` is what saves a snapshot (tests pass their own)
+    fn spawn(write: fn(&std::path::Path, &str)) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel::<SaverMessage>();
+        let generation = std::sync::Arc::new(std::sync::Mutex::new(0u64));
+        let current = std::sync::Arc::clone(&generation);
+        std::thread::spawn(move || {
+            while let Ok(message) = receiver.recv() {
+                let mut job = match message {
+                    SaverMessage::Save(job) => job,
+                    SaverMessage::Barrier(done) => {
+                        let _ = done.send(());
+                        continue;
                     }
-                    write_user_bigrams_file(&job.0, &job.1);
+                };
+                // Only the newest snapshot is written; a barrier met on the way is answered
+                // after that write
+                let mut barriers = Vec::new();
+                while let Ok(newer) = receiver.try_recv() {
+                    match newer {
+                        SaverMessage::Save(newer) => job = newer,
+                        SaverMessage::Barrier(done) => barriers.push(done),
+                    }
                 }
-            });
-            tx
+                {
+                    let generation = current.lock().unwrap_or_else(|e| e.into_inner());
+                    if *generation == job.generation {
+                        write(&job.path, &job.content);
+                    }
+                }
+                for done in barriers {
+                    let _ = done.send(());
+                }
+            }
         });
-        let _ = saver.send((path, content));
+        Self { sender, generation }
+    }
+
+    fn save(&self, path: std::path::PathBuf, content: String) {
+        let generation = *self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.sender.send(SaverMessage::Save(SaveJob {
+            generation,
+            path,
+            content,
+        }));
+    }
+
+    /// Discard every queued save and delete the learned phrases file
+    pub fn clear(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        Self::clear_locked(&mut generation, path)
+    }
+
+    fn clear_locked(generation: &mut u64, path: &std::path::Path) -> std::io::Result<()> {
+        *generation += 1;
+        remove_learned_files(path)
+    }
+
+    /// Block until the writer has dealt with everything queued so far
+    pub fn wait_idle(&self) {
+        let (done, answered) = std::sync::mpsc::channel();
+        self.sender.send(SaverMessage::Barrier(done)).unwrap();
+        answered.recv().unwrap();
     }
 }
 
@@ -2063,5 +2163,68 @@ mod tests {
         assert!(!engine.is_sensitive);
         assert!(!engine.lock_state_uncertain);
         assert!(engine.can_learn());
+    }
+
+    fn saver_test_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("typesuggest-saver-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_saver_writes_a_queued_snapshot() {
+        let dir = saver_test_dir("writes");
+        let path = dir.join("user_bigrams.tsv");
+        let saver = LearnedSaver::spawn(write_user_bigrams_file);
+        saver.save(path.clone(), "my\tservice\t1\n".to_string());
+        saver.wait_idle();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my\tservice\t1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_saver_writes_nothing_after_a_clear_even_if_a_save_was_queued() {
+        let dir = saver_test_dir("queued");
+        let path = dir.join("user_bigrams.tsv");
+        let saver = LearnedSaver::spawn(write_user_bigrams_file);
+        // The writer waits on the generation lock while the save sits in its queue and the
+        // clear happens: the order the finding describes
+        let mut held = saver.generation.lock().unwrap();
+        saver
+            .sender
+            .send(SaverMessage::Save(SaveJob {
+                generation: *held,
+                path: path.clone(),
+                content: "old\tphrase\t3\n".to_string(),
+            }))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        LearnedSaver::clear_locked(&mut held, &path).unwrap();
+        drop(held);
+        saver.wait_idle();
+        assert!(!path.exists(), "a save queued before the clear was written");
+        assert!(!path.with_extension("tsv.tmp").exists());
+        // Saves made after the clear are written again
+        saver.save(path.clone(), "new\tphrase\t1\n".to_string());
+        saver.wait_idle();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\tphrase\t1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_saver_clear_deletes_the_file_and_the_temporary_file() {
+        let dir = saver_test_dir("clear");
+        let path = dir.join("user_bigrams.tsv");
+        std::fs::write(&path, "a\tb\t1\n").unwrap();
+        std::fs::write(path.with_extension("tsv.tmp"), "a\tb\t1\n").unwrap();
+        let saver = LearnedSaver::spawn(write_user_bigrams_file);
+        saver.clear(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!path.with_extension("tsv.tmp").exists());
+        // Clearing again with nothing there is not an error
+        saver.clear(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

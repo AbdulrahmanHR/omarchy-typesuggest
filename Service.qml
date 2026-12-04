@@ -223,7 +223,9 @@ Item {
     else turnOn()
   }
 
-  // typesuggest restarts the service itself so the daemon forgets them too.
+  // typesuggest stops its own service first (so nothing can save the old phrases
+  // again), deletes them and starts the service again. It refuses, with one line
+  // that finishStep shows as lastError, if it cannot be sure nothing is running.
   function clearLearned() {
     if (!installed || hasQueued("clear")) return
     lastError = ""
