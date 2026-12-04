@@ -282,6 +282,8 @@ fn enable_autostart_with(
     check_unit_entitlement(systemctl, config_dir, owned_file)?;
     let _service_file = ensure_systemd_service(config_dir, owned_file)?;
     user_systemctl(systemctl, &["daemon-reload"])?;
+    // The reload can bring in a unit or drop-in that was not loaded before: look again
+    check_unit_entitlement(systemctl, config_dir, owned_file)?;
     user_systemctl(systemctl, &["enable", "typesuggest.service"])?;
     println!("Autostart enabled: typesuggest will start automatically on login.");
     Ok(())
@@ -294,13 +296,16 @@ fn setup_lock_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state_home.join("typesuggest").join("setup.lock"))
+    let path = state_home.join("typesuggest").join("setup.lock");
+    owned::assert_test_path_is_temporary(&path);
+    Some(path)
 }
 
 /// Take the exclusive lock at `path` without waiting. The lock lasts as long as the returned file.
 fn try_lock_setup(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+    owned::assert_test_path_is_temporary(path);
     if let Some(dir) = path.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -332,7 +337,15 @@ fn lock_setup() -> Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
         return Ok(None);
     }
     let path = setup_lock_path().ok_or("Cannot locate the state directory: HOME is not set")?;
-    Ok(Some(try_lock_setup(&path)?))
+    lock_setup_at(&path)
+}
+
+/// Same, with the lock file given (tests pass a path of their own)
+fn lock_setup_at(path: &Path) -> Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
+    if std::env::var_os("TYPESUGGEST_SETUP_LOCK_HELD").is_some_and(|v| v == "1") {
+        return Ok(None);
+    }
+    Ok(Some(try_lock_setup(path)?))
 }
 
 fn enable_autostart(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -433,10 +446,49 @@ fn toggle_service_with(
     } else {
         ensure_systemd_service(config_dir, owned_file)?;
         user_systemctl(systemctl, &["daemon-reload"])?;
+        check_unit_entitlement(systemctl, config_dir, owned_file)?;
         user_systemctl(systemctl, &["start", "typesuggest.service"])?;
         println!("typesuggest service started.");
     }
     Ok(())
+}
+
+/// Restart typesuggest.service after the learned phrases were cleared, so the running program
+/// forgets them. Only if it is a unit TypeSuggest manages: for a custom unit the phrases stay
+/// cleared on disk and the user is told to restart their own service. Returns a note for the
+/// user when the service was not restarted.
+fn restart_after_clearing(systemctl: &str, config_dir: &Path, owned_file: &Path) -> Option<String> {
+    match setup_lock_path() {
+        Some(lock_path) => {
+            restart_after_clearing_with(systemctl, config_dir, owned_file, &lock_path)
+        }
+        None => Some(
+            "typesuggest.service was not restarted (cannot locate the state directory). If \
+             typesuggest is running, restart it yourself to make it forget them."
+                .to_string(),
+        ),
+    }
+}
+
+fn restart_after_clearing_with(
+    systemctl: &str,
+    config_dir: &Path,
+    owned_file: &Path,
+    lock_path: &Path,
+) -> Option<String> {
+    let restart = || -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = lock_setup_at(lock_path)?;
+        check_unit_entitlement(systemctl, config_dir, owned_file)?;
+        user_systemctl(systemctl, &["try-restart", "typesuggest.service"])
+    };
+    match restart() {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "typesuggest.service was not restarted ({}). If typesuggest is running, restart it \
+             yourself to make it forget them.",
+            e
+        )),
+    }
 }
 
 fn print_help() {
@@ -737,14 +789,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A running daemon still holds the phrases in memory and would write them back
                 // on the next accepted suggestion
-                let restarted = std::process::Command::new("systemctl")
-                    .args(["--user", "try-restart", "typesuggest.service"])
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if !restarted {
-                    println!(
-                        "If typesuggest is running outside systemd, restart it to forget them."
-                    );
+                let owned_file = owned::owned_files_path()
+                    .ok_or("Cannot locate the state directory: HOME is not set")?;
+                if let Some(note) = restart_after_clearing("systemctl", &config_dir, &owned_file) {
+                    println!("{}", note);
                 }
                 return Ok(());
             }
@@ -1606,14 +1654,14 @@ mod tests {
 
         let packaged = fake_manager(&dir, "packaged", PACKAGED_SERVICE_UNIT, "", &log);
         assert!(check_unit_entitlement(&packaged, &config, &owned_file).is_ok());
-        assert!(toggle_service_with(&packaged, &config, &owned_file).is_ok());
+
+        let none = fake_manager(&dir, "none", "", "", &log);
+        assert!(toggle_service_with(&none, &config, &owned_file).is_ok());
         assert!(
             mutating_calls(&log)
                 .iter()
                 .any(|c| c == "--user start typesuggest.service")
         );
-
-        let none = fake_manager(&dir, "none", "", "", &log);
         assert!(check_unit_entitlement(&none, &config, &owned_file).is_ok());
 
         // A unit from another location (e.g. /etc) is custom
@@ -1700,5 +1748,148 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clear_learned_restarts_only_a_unit_we_manage() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typesuggest_clear_{}", unique_id));
+        let config = dir.join("config");
+        let owned_file = dir.join("state").join("owned-files");
+        let service_dir = config.join("systemd").join("user");
+        let unit = service_dir.join("typesuggest.service");
+        std::fs::create_dir_all(&service_dir).unwrap();
+        let log = dir.join("calls.log");
+        let manager = fake_manager(&dir, "user", &unit.to_string_lossy(), "", &log);
+        let restarts = |log: &Path| {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("try-restart"))
+                .count()
+        };
+
+        // A custom unit: no restart, a note that says what to do
+        std::fs::write(&unit, "[Service]\nExecStart=/bin/true\n").unwrap();
+        let note = restart_after_clearing_with(
+            &manager,
+            &config,
+            &owned_file,
+            &dir.join("state").join("setup.lock"),
+        )
+        .unwrap();
+        assert!(note.contains("custom typesuggest.service"), "{}", note);
+        assert!(note.contains("restart it yourself"), "{}", note);
+        assert_eq!(restarts(&log), 0);
+
+        // Our own recorded unit: restarted, nothing to say
+        let content = service_unit_for(Path::new("/usr/bin/typesuggest"));
+        std::fs::write(&unit, &content).unwrap();
+        owned::set_owned_record(
+            &owned_file,
+            "systemd-unit",
+            Some((&owned::sha256_hex(content.as_bytes()), &unit)),
+        )
+        .unwrap();
+        assert!(
+            restart_after_clearing_with(
+                &manager,
+                &config,
+                &owned_file,
+                &dir.join("state").join("setup.lock")
+            )
+            .is_none()
+        );
+        assert_eq!(restarts(&log), 1);
+
+        // A drop-in appearing: refused again
+        let with_drop_in = fake_manager(&dir, "dropin", &unit.to_string_lossy(), "/x/o.conf", &log);
+        assert!(
+            restart_after_clearing_with(
+                &with_drop_in,
+                &config,
+                &owned_file,
+                &dir.join("state").join("setup.lock")
+            )
+            .is_some()
+        );
+        assert_eq!(restarts(&log), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unit_checked_again_after_daemon_reload() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("typesuggest_reload_{}", unique_id));
+        let config = dir.join("config");
+        let owned_file = dir.join("state").join("owned-files");
+        std::fs::create_dir_all(&config).unwrap();
+        let log = dir.join("calls.log");
+        let user_unit = config.join("systemd/user/typesuggest.service");
+        // Reports a clean unit until daemon-reload has run, then a drop-in
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >>'{log}'\nif [ \"$2\" = show ]; then\n\
+             echo LoadState=loaded\n\
+             if grep -q daemon-reload '{log}'; then echo FragmentPath={frag}; echo DropInPaths=/x/override.conf; \
+             else echo FragmentPath=; echo DropInPaths=; fi\n\
+             exit 0\nfi\n[ \"$2\" = is-active ] && {{ echo inactive; exit 3; }}\nexit 0\n",
+            log = log.display(),
+            frag = user_unit.display()
+        );
+        let manager = fake_systemctl(&dir, "reload", &script);
+        let err = enable_autostart_with(&manager, &config, &owned_file).unwrap_err();
+        assert!(
+            err.to_string().contains("drop-ins: /x/override.conf"),
+            "{}",
+            err
+        );
+        let calls = mutating_calls(&log);
+        assert_eq!(
+            calls,
+            vec!["--user daemon-reload".to_string()],
+            "{:?}",
+            calls
+        );
+        std::fs::remove_file(&log).unwrap();
+        let err = toggle_service_with(&manager, &config, &owned_file).unwrap_err();
+        assert!(
+            err.to_string().contains("drop-ins: /x/override.conf"),
+            "{}",
+            err
+        );
+        let calls = mutating_calls(&log);
+        assert_eq!(
+            calls,
+            vec!["--user daemon-reload".to_string()],
+            "{:?}",
+            calls
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the temp dir")]
+    fn test_guard_rejects_the_real_state_directory() {
+        // What a leaking test would do: resolve a path in the real state dir
+        let _ = try_lock_setup(Path::new(
+            "/home/someone/.local/state/typesuggest/setup.lock",
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the temp dir")]
+    fn test_guard_rejects_real_ownership_records() {
+        let unit = Path::new("/home/someone/.config/systemd/user/typesuggest.service");
+        let _ = owned::set_owned_record(
+            Path::new("/home/someone/.local/state/typesuggest/owned-files"),
+            "systemd-unit",
+            Some(("abc", unit)),
+        );
     }
 }

@@ -433,6 +433,22 @@ journaled() {
   return 1
 }
 
+# Re-checks, right before a restoring operation, that typesuggest.service is still a
+# unit setup may manage. If it is not (a custom unit or drop-in appeared), its state
+# is the user's and is left alone; that is not a restoration failure. Fcitx5 is
+# always restored, so the user keeps an input method.
+may_manage() {
+  [[ $1 == typesuggest ]] || return 0
+  unit_entitlement && return 0
+  local status=$?
+  if ((status == 2)); then
+    restore_failures+=("check $2 ($entitlement_why)")
+  else
+    printf '%sKeeping the state of your %s as it is (%s): it is not a unit TypeSuggest manages.%s\n' "$red" "$2" "$entitlement_why" "$reset" >&2
+  fi
+  return 1
+}
+
 # Undoes what the journal says was attempted on one unit, comparing with the
 # snapshot taken before setup: the enabled state only if setup tried to change it,
 # the running state only if setup tried to start, stop or restart it.
@@ -447,14 +463,14 @@ restore_unit() {
     return
   fi
   local now_enabled=$unit_enabled now_active=$unit_running
-  if $touched_enable && [[ $now_enabled != "$was_enabled" ]]; then
+  if $touched_enable && [[ $now_enabled != "$was_enabled" ]] && may_manage "$name" "$svc"; then
     if $was_enabled; then
       run systemctl --user enable "$svc" || restore_failures+=("re-enable $svc")
     else
       run systemctl --user disable "$svc" || restore_failures+=("disable $svc")
     fi
   fi
-  if $touched_active; then
+  if $touched_active && may_manage "$name" "$svc"; then
     if $was_active; then
       # After a restored program the running one must be restarted to pick it up
       if ! $now_active || { [[ $name == typesuggest ]] && $typesuggest_restarted && $binary_restored; }; then
@@ -634,10 +650,17 @@ unit_is_generated() {
   return 1
 }
 
-check_unit_entitlement() {
-  local out key val load="" frag="" dropins="" why=""
+# Asks systemd what typesuggest.service is right now. Returns 0 if setup may manage it,
+# 1 if it is a custom unit (entitlement_why says which) and 2 if that could not be
+# found out. It is run again before every service operation, forward and in
+# rollback, because the unit can change at any time (during the download, or by a
+# daemon-reload).
+entitlement_why=""
+unit_entitlement() {
+  local out key val load="" frag="" dropins=""
+  entitlement_why=""
   out="$(systemctl --user show -p FragmentPath -p DropInPaths -p LoadState -- typesuggest.service 2>/dev/null)" ||
-    fail "Cannot query the systemd user manager (typesuggest.service). Nothing was changed."
+    { entitlement_why="the systemd user manager did not answer"; return 2; }
   while IFS== read -r key val; do
     case $key in
       LoadState) load=$val ;;
@@ -645,27 +668,36 @@ check_unit_entitlement() {
       DropInPaths) dropins=$val ;;
     esac
   done <<<"$out"
-  [[ -n $load ]] || fail "Cannot query the systemd user manager (typesuggest.service). Nothing was changed."
+  [[ -n $load ]] || { entitlement_why="systemctl gave no unit state"; return 2; }
   if [[ -n $dropins ]]; then
-    why="drop-ins: $dropins"
+    entitlement_why="drop-ins: $dropins"
   elif [[ -e $service_file || -L $service_file ]]; then
     if [[ -n $frag && $frag != "$service_file" ]]; then
-      why="$service_file"
+      entitlement_why="$service_file"
     elif ! owned_file_is_ours "systemd-unit" "$service_file"; then
       if unit_is_generated "$service_file"; then
         printf '%s%s: written by TypeSuggest before ownership records existed; recording it%s\n' "$dim" "$(tidy "$service_file")" "$reset"
         record_owned_file "systemd-unit" "$service_file" ||
-          fail "Could not record $(tidy "$service_file"). Nothing was changed."
+          { entitlement_why="could not record $service_file"; return 2; }
       else
-        why="$service_file"
+        entitlement_why="$service_file"
       fi
     fi
   elif [[ -n $frag && $frag != "$packaged_unit" ]]; then
-    why="$frag"
+    entitlement_why="$frag"
   fi
-  if [[ -n $why ]]; then
-    fail "A custom typesuggest.service exists ($why). TypeSuggest setup will not manage it. Remove or rename it (and any typesuggest.service.d drop-ins), or set TypeSuggest up with your own unit yourself, then run this again. Nothing was changed."
-  fi
+  [[ -z $entitlement_why ]]
+}
+
+# Before any change: stop if the unit cannot be managed
+check_unit_entitlement() {
+  local status=0
+  unit_entitlement || status=$?
+  case $status in
+    0) ;;
+    2) fail "Cannot check typesuggest.service ($entitlement_why). Nothing was changed." ;;
+    *) fail "A custom typesuggest.service exists ($entitlement_why). TypeSuggest setup will not manage it. Remove or rename it (and any typesuggest.service.d drop-ins), or set TypeSuggest up with your own unit yourself, then run this again. Nothing was changed." ;;
+  esac
 }
 check_unit_entitlement
 
@@ -709,14 +741,29 @@ fi
 step "3/4 Starting TypeSuggest"
 # If there is no unit, the program creates one and records it (pending, then final)
 # in owned-files itself. This script holds the setup lock; tell the program so it
-# does not wait on it
-journal typesuggest enable
-if ! TYPESUGGEST_SETUP_LOCK_HELD=1 run "$target" --enable-autostart ||
-  ! { typesuggest_restarted=true; journal typesuggest restart; run systemctl --user restart typesuggest; } ||
-  ! { sleep 2 && query_unit typesuggest.service && $unit_running && $unit_enabled; }; then
+# does not wait on it. The unit is checked again before each operation: it can have
+# changed since the first check (during the download, or by the program's
+# daemon-reload). Nothing is journaled or done once it is not ours to manage.
+start_ok=true
+unit_entitlement || start_ok=false
+if $start_ok; then
+  journal typesuggest enable
+  TYPESUGGEST_SETUP_LOCK_HELD=1 run "$target" --enable-autostart || start_ok=false
+fi
+if $start_ok; then unit_entitlement || start_ok=false; fi
+if $start_ok; then
+  typesuggest_restarted=true
+  journal typesuggest restart
+  run systemctl --user restart typesuggest || start_ok=false
+fi
+if $start_ok; then
+  { sleep 2 && query_unit typesuggest.service && $unit_running && $unit_enabled; } || start_ok=false
+fi
+if ! $start_ok; then
   printf '%sTypeSuggest is not running and enabled.%s See: journalctl --user -u typesuggest\n' "$red" "$reset"
   echo "If it says \"Input method unavailable\", another input method is still running."
   echo "TypeSuggest must also be enabled for the next login; otherwise no input method would start."
+  [[ -z $entitlement_why ]] || printf '%stypesuggest.service is not a unit TypeSuggest may manage (%s); it was left as it is.%s\n' "$red" "$entitlement_why" "$reset"
   if rollback; then
     fail "TypeSuggest failed to start; restored previous service state."
   else

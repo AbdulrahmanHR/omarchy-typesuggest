@@ -23,8 +23,26 @@ pub fn owned_files_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state_home.join("typesuggest").join("owned-files"))
+    let path = state_home.join("typesuggest").join("owned-files");
+    assert_test_path_is_temporary(&path);
+    Some(path)
 }
+
+/// Safety net for the unit tests: they must never reach the real state directory. Under
+/// `cfg(test)` a lock or records path outside the temp dir panics, so a test that resolves
+/// `$XDG_STATE_HOME` or HOME fails loudly instead of leaving files there.
+#[cfg(test)]
+pub fn assert_test_path_is_temporary(path: &Path) {
+    assert!(
+        path.starts_with(std::env::temp_dir()),
+        "a test reached {:?}, outside the temp dir {:?}: pass it a path of its own",
+        path,
+        std::env::temp_dir()
+    );
+}
+
+#[cfg(not(test))]
+pub fn assert_test_path_is_temporary(_path: &Path) {}
 
 /// Replace the record of `kind` with `entry` (`sha` or `pending:<sha>`, and the file's path),
 /// or drop it with `None`; the records of other kinds are kept. The new records are written
@@ -37,6 +55,7 @@ pub fn set_owned_record(
 ) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+    assert_test_path_is_temporary(owned_file);
     let prefix = format!("{} ", kind);
     let mut lines: Vec<String> = match std::fs::read_to_string(owned_file) {
         Ok(content) => content
