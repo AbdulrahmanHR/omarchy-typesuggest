@@ -40,25 +40,60 @@ mkdir -p "$bin"
 cat >"$bin/systemctl" <<'EOF'
 #!/bin/bash
 # $STUB_DIR/show.<unit> holds the properties `show` prints (all of them when no -p is
-# given); fail_exec makes the full query fail; other commands are logged and succeed
+# given); fail_exec makes the full query of typesuggest.service fail; list_units and
+# list_unit_files hold what the listings print; fail_list / fail_batch make those fail;
+# truncate_batch drops the last unit of a batch; other commands are logged and succeed
 args="$*"
 echo "$args" >>"$STUB_DIR/systemctl.log"
-if [[ $2 == show ]]; then
-  unit="${*: -1}"
-  [[ $args != *" -p "* && -e $STUB_DIR/fail_exec ]] && exit 1
-  [[ -e $STUB_DIR/fail_show ]] && exit 1
-  if [[ $args != *" -p "* ]]; then
-    cat "$STUB_DIR/show.$unit"
+case $2 in
+  list-units)
+    [[ -e $STUB_DIR/fail_list ]] && exit 1
+    cat "$STUB_DIR/list_units" 2>/dev/null
     exit 0
-  fi
-  want=" $* "
-  while IFS= read -r line; do
-    key=${line%%=*}
-    [[ $want == *" -p $key "* ]] && printf '%s\n' "$line"
-  done <"$STUB_DIR/show.$unit"
-  exit 0
-fi
+    ;;
+  list-unit-files)
+    [[ -e $STUB_DIR/fail_list ]] && exit 1
+    cat "$STUB_DIR/list_unit_files" 2>/dev/null
+    exit 0
+    ;;
+  show)
+    [[ -e $STUB_DIR/fail_show ]] && exit 1
+    units=()
+    seen=false
+    for a in "${@:3}"; do
+      if $seen; then units+=("$a"); fi
+      [[ $a == -- ]] && seen=true
+    done
+    if ((${#units[@]} > 1)) || [[ ${units[0]} != typesuggest.service ]]; then
+      [[ -e $STUB_DIR/fail_batch ]] && exit 1
+      [[ -e $STUB_DIR/truncate_batch ]] && unset 'units[-1]'
+      for u in "${units[@]}"; do
+        if [[ -f $STUB_DIR/show.$u ]]; then cat "$STUB_DIR/show.$u"; else printf 'Id=%s\nLoadState=not-found\n' "$u"; fi
+        echo
+      done
+      exit 0
+    fi
+    unit="${units[0]}"
+    [[ $args != *" -p "* && -e $STUB_DIR/fail_exec ]] && exit 1
+    if [[ $args != *" -p "* ]]; then
+      cat "$STUB_DIR/show.$unit"
+      exit 0
+    fi
+    want=" $* "
+    while IFS= read -r line; do
+      key=${line%%=*}
+      [[ $want == *" -p $key "* ]] && printf '%s\n' "$line"
+    done <"$STUB_DIR/show.$unit"
+    exit 0
+    ;;
+esac
 exit 0
+EOF
+cat >"$bin/systemd-analyze" <<'EOF'
+#!/bin/bash
+# `--user unit-paths`: the directories listed in $STUB_DIR/analyze_paths
+[[ -e $STUB_DIR/fail_analyze ]] && exit 1
+cat "$STUB_DIR/analyze_paths"
 EOF
 cat >"$bin/gum" <<'EOF'
 #!/bin/bash
@@ -88,13 +123,14 @@ cat >"$bin/jq" <<'EOF'
 #!/bin/bash
 sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "${@: -1}" | head -n1
 EOF
-chmod +x "$bin/systemctl" "$bin/gum" "$bin/curl" "$bin/jq"
+chmod +x "$bin/systemctl" "$bin/systemd-analyze" "$bin/gum" "$bin/curl" "$bin/jq"
 
 # Fresh home with the stand-ins wired up. Sets $h (home) and $STUB_DIR.
 new_home() {
   h="$(mktemp -d "$work/home.XXXXXX")"
   export STUB_DIR="$h/.stub"
-  mkdir -p "$STUB_DIR" "$h/.local/bin" "$h/.config/systemd/user" "$h/.local/state/typesuggest" "$h/tmp"
+  mkdir -p "$STUB_DIR" "$h/run/systemd" "$h/.local/bin" "$h/.config/systemd/user" "$h/.local/state/typesuggest" "$h/tmp"
+  printf '%s\n' "$h/.config/systemd/user" >"$STUB_DIR/analyze_paths"
   printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\nFragmentPath=\nDropInPaths=\nExecStart=\n' >"$STUB_DIR/show.typesuggest.service"
   printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nFragmentPath=\nDropInPaths=\n' >"$STUB_DIR/show.omarchy-fcitx5.service"
 }
@@ -116,7 +152,7 @@ custom_unit() {
 }
 
 run_uninstall() {
-  out="$(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$h" PATH="$bin:$PATH" STUB_DIR="$STUB_DIR" bash "$root/scripts/uninstall-typesuggest.sh" </dev/null 2>&1)"
+  out="$(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$h" XDG_RUNTIME_DIR="$h/run" XDG_CONFIG_DIRS="$h/xdgc" XDG_DATA_DIRS="$h/xdgd" TYPESUGGEST_TEST_ISOLATED=1 PATH="$bin:$PATH" STUB_DIR="$STUB_DIR" bash "$root/scripts/uninstall-typesuggest.sh" </dev/null 2>&1)"
   status=$?
 }
 run_install() {
@@ -283,6 +319,96 @@ install_recorded_program
 printf '[Service]\nExecStartPost=/opt/x/notify\nExecStop=/usr/bin/true\n' >"$h/.config/systemd/user/other.service"
 run_uninstall
 check "another unit that does not use the program: program removed" test ! -e "$h/.local/bin/typesuggest"
+
+# Units outside the usual directories and units only the manager knows
+new_home
+install_recorded_program
+prog="$h/.local/bin/typesuggest"
+mkdir -p "$h/run/systemd/generator"
+printf '[Service]\nExecStart=%s run\n' "$prog" >"$h/run/systemd/generator/gen.service"
+run_uninstall
+check "unit only in the generator dir: program kept" program_kept
+check "unit only in the generator dir: record kept" record_kept
+new_home
+install_recorded_program
+mkdir -p "$h/run/systemd/transient"
+printf '[Service]\nExecStart=%%h/.local/bin/typesuggest\n' >"$h/run/systemd/transient/run-u1.service"
+run_uninstall
+check "transient unit: program kept" program_kept
+new_home
+install_recorded_program
+mkdir -p "$h/extra"
+printf '%s\n%s\n' "$h/.config/systemd/user" "$h/extra" >"$STUB_DIR/analyze_paths"
+printf '[Service]\nExecStopPost=%%h/.local/bin/typesuggest --cleanup\n' >"$h/extra/x.service"
+run_uninstall
+check "unit in a directory systemd-analyze reports: program kept" program_kept
+new_home
+install_recorded_program
+echo "loaded.service loaded active running A loaded unit" >"$STUB_DIR/list_units"
+printf 'Id=loaded.service\nExecStart=%s\n' "$(exec_line "$h/.local/bin/typesuggest" "$h/.local/bin/typesuggest")" >"$STUB_DIR/show.loaded.service"
+run_uninstall
+check "loaded unit known only to systemctl: program kept" program_kept
+check "loaded unit known only to systemctl: record kept" record_kept
+new_home
+install_recorded_program
+echo "foo.socket enabled enabled" >"$STUB_DIR/list_unit_files"
+printf 'Id=foo.socket\nExecStartPre=%s\n' "$(exec_line "$h/.local/bin/typesuggest" "$h/.local/bin/typesuggest" --pre)" >"$STUB_DIR/show.foo.socket"
+run_uninstall
+check "socket unit with ExecStartPre reported by systemctl: program kept" program_kept
+new_home
+install_recorded_program
+printf '[Socket]\nListenStream=/run/x\nExecStartPre=%%h/.local/bin/typesuggest --pre\n' >"$h/.config/systemd/user/foo.socket"
+run_uninstall
+check "socket unit file with ExecStartPre: program kept" program_kept
+new_home
+install_recorded_program
+printf '[Service]\nExecStart=/opt/x/run\n' >"$h/.config/systemd/user/unreadable.service"
+chmod 000 "$h/.config/systemd/user/unreadable.service"
+run_uninstall
+check "unreadable unit file: program kept" program_kept
+check "unreadable unit file: says so and prints the rm line" grep -q "cannot read" <<<"$out"
+chmod 600 "$h/.config/systemd/user/unreadable.service"
+new_home
+install_recorded_program
+mkdir -p "$h/extra/sub"
+printf '%s\n%s\n' "$h/.config/systemd/user" "$h/extra" >"$STUB_DIR/analyze_paths"
+chmod 000 "$h/extra/sub"
+run_uninstall
+check "unreadable subdirectory: program kept" program_kept
+chmod 700 "$h/extra/sub"
+new_home
+install_recorded_program
+mkdir -p "$h/extra"
+printf '%s\n' "$h/extra" >"$STUB_DIR/analyze_paths"
+chmod 000 "$h/extra"
+run_uninstall
+check "unreadable unit directory: program kept" program_kept
+chmod 700 "$h/extra"
+for f in fail_analyze fail_list fail_batch truncate_batch; do
+  new_home
+  install_recorded_program
+  echo "a.service loaded active running A" >"$STUB_DIR/list_units"
+  printf 'Id=a.service\nExecStart=%s\n' "$(exec_line /usr/bin/true /usr/bin/true)" >"$STUB_DIR/show.a.service"
+  touch "$STUB_DIR/$f"
+  run_uninstall
+  check "$f: program kept" program_kept
+  check "$f: record kept" record_kept
+  check "$f: prints the rm line" grep -q "rm $h/.local/bin/typesuggest" <<<"$out"
+done
+: >"$work/empty"
+new_home
+install_recorded_program
+: >"$STUB_DIR/analyze_paths"
+run_uninstall
+check "empty unit search path: program kept" program_kept
+# Everything the manager has loaded is known and none of it uses the program
+new_home
+install_recorded_program
+printf 'a.service loaded active running A\nb.socket loaded active listening B\n' >"$STUB_DIR/list_units"
+printf 'Id=a.service\nExecStart=%s\nExecReload=%s\n' "$(exec_line /usr/bin/true /usr/bin/true)" "$(exec_line /usr/bin/true /usr/bin/true -r)" >"$STUB_DIR/show.a.service"
+printf 'Id=b.socket\nExecStartPre=%s\n' "$(exec_line /usr/bin/true /usr/bin/true)" >"$STUB_DIR/show.b.socket"
+run_uninstall
+check "loaded units that do not use the program: program removed" test ! -e "$h/.local/bin/typesuggest"
 
 # No unit at all: program removed
 new_home

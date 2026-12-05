@@ -327,7 +327,7 @@ wrapper_uncertain=true
 command_needs_program() {
   local path=$1 args=$2 where=$3 have base
   if [[ $path != /* ]]; then
-    if $wrapper_uncertain || grep -qiF -e typesuggest <<<"$path $args"; then
+    if $wrapper_uncertain || grep -qiF -e "$target" <<<"$path $args"; then
       unit_check_why="$where runs $path, which is not an absolute path"
       return 2
     fi
@@ -343,12 +343,19 @@ command_needs_program() {
       return 2
       ;;
   esac
-  if [[ -f $have && -r $have ]] && [[ "$(head -c 2 -- "$have" 2>/dev/null)" == '#!' ]] &&
-    grep -qiF -e typesuggest -- "$have" 2>/dev/null; then
-    unit_check_why="$where runs the script $path, which mentions typesuggest"
-    return 2
+  if [[ -f $have ]]; then
+    if [[ -r $have ]]; then
+      if [[ "$(head -c 2 -- "$have")" == '#!' ]] && grep -qiF -e typesuggest -- "$have"; then
+        unit_check_why="$where runs the script $path, which mentions typesuggest"
+        return 2
+      fi
+    elif $wrapper_uncertain; then
+      unit_check_why="cannot read $path, which $where runs"
+      return 2
+    fi
   fi
-  if [[ -n $args ]] && { grep -qiF -e typesuggest <<<"$args" || grep -qF -e "$target_resolved" <<<"$args"; }; then
+  # typesuggest.service: any mention. Other units: only a reference to this program
+  if [[ -n $args ]] && { { $wrapper_uncertain && grep -qiF -e typesuggest <<<"$args"; } || grep -qF -e "$target_resolved" <<<"$args" || grep -qF -e "$target" <<<"$args"; }; then
     unit_check_why="$where passes typesuggest as an argument to $path"
     return 2
   fi
@@ -358,7 +365,7 @@ command_needs_program() {
 # The Exec* properties systemd reports (effective: drop-ins and overrides included)
 # in $1, the full `systemctl show` output. Every command property is parsed.
 effective_commands_need_program() {
-  local line key val entry path argv args status
+  local line key val path argv args status i paths argvs
   while IFS= read -r line; do
     key=${line%%=*}
     val=${line#*=}
@@ -367,19 +374,23 @@ effective_commands_need_program() {
       unit_check_why="systemd reports $key in a form this cannot read"
       return 2
     fi
-    while IFS= read -r entry; do
-      path="$(sed -n 's/.*path=\([^ ;]*\).*/\1/p' <<<"$entry")"
-      argv="$(sed -n 's/.*argv\[\]=\([^;]*\).*/\1/p' <<<"$entry")"
-      if [[ -z $path ]]; then
-        unit_check_why="systemd reports a $key entry without a program"
-        return 2
-      fi
+    # Each entry has one "path=..." and one "argv[]=..." (an argument may hold braces, so
+    # the entries are read by those markers, not split on braces)
+    mapfile -t paths < <(grep -o 'path=[^;]*' <<<"$val" | sed 's/^path=//; s/[[:space:]]*$//')
+    mapfile -t argvs < <(grep -o 'argv\[\]=[^;]*' <<<"$val" | sed 's/^argv\[\]=//; s/[[:space:]]*$//')
+    if ((${#paths[@]} == 0)); then
+      unit_check_why="systemd reports a $key entry without a program"
+      return 2
+    fi
+    for i in "${!paths[@]}"; do
+      path=${paths[i]}
+      argv=${argvs[i]:-}
       args="${argv#* }"
       [[ $args == "$argv" ]] && args=""
       status=0
       command_needs_program "$path" "$args" "$key" || status=$?
       ((status == 1)) || return "$status"
-    done < <(grep -o '{[^}]*}' <<<"$val")
+    done
   done <<<"$1"
   return 1
 }
@@ -406,7 +417,7 @@ file_commands_need_program() {
     word="${word//\"/}"
     rest=""
     [[ $val == *[[:space:]]* ]] && rest="${val#*[[:space:]]}"
-    if [[ $word == *[%\$]* ]] && { $wrapper_uncertain || grep -qiF -e typesuggest <<<"$val"; }; then
+    if [[ $word == *[%\$]* ]] && { $wrapper_uncertain || grep -qiF -e "$target" <<<"$val"; }; then
       unit_check_why="the $key in $file uses a variable this cannot resolve ($word)"
       return 2
     fi
@@ -461,18 +472,120 @@ unit_program_check() {
       return 2
     fi
   fi
-  # Any other unit in the user unit directories whose commands could use the program
+  # Every other unit: the ones the user manager has loaded or knows, and every unit file and
+  # drop-in in every directory it loads units from
   wrapper_uncertain=false
-  for dir in "$config_home/systemd/user" "$HOME/.local/share/systemd/user" /etc/systemd/user /usr/lib/systemd/user; do
-    [[ -d $dir ]] || continue
-    while IFS= read -r file; do
-      case ${file#"$dir"/} in typesuggest.service | */typesuggest.service | typesuggest.service.d/*) continue ;; esac
-      status=0
-      file_commands_need_program "$file" || status=$?
-      ((status == 1)) || return "$status"
-    done < <(find "$dir" \( -name '*.service' -o -name '*.conf' -o -name '*.timer' \) \( -type f -o -type l \) 2>/dev/null)
+  other_units_need_program
+}
+
+# The directories the user manager loads units from, one per line: what
+# `systemd-analyze --user unit-paths` reports, plus the documented search path (systemd.unit(5))
+# in case it leaves one out. A failed or empty answer is an incomplete check.
+# TYPESUGGEST_TEST_ISOLATED=1 (tests only) drops the documented directories outside $HOME.
+unit_search_dirs() {
+  local out dir runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}" d list=()
+  out="$(systemd-analyze --user unit-paths 2>&1)" || {
+    unit_check_why="systemd-analyze did not list the unit search path"
+    return 2
+  }
+  [[ -n $out ]] || {
+    unit_check_why="systemd-analyze reported an empty unit search path"
+    return 2
+  }
+  list+=("$config_home/systemd/user.control" "$runtime/systemd/user.control" "$runtime/systemd/transient"
+    "$runtime/systemd/generator.early" "$config_home/systemd/user" /etc/systemd/user "$runtime/systemd/user"
+    /run/systemd/user "$runtime/systemd/generator" "$HOME/.local/share/systemd/user")
+  IFS=: read -r -a d <<<"${XDG_CONFIG_DIRS:-/etc/xdg}"
+  for dir in "${d[@]}"; do [[ -z $dir ]] || list+=("$dir/systemd/user"); done
+  IFS=: read -r -a d <<<"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for dir in "${d[@]}"; do [[ -z $dir ]] || list+=("$dir/systemd/user"); done
+  list+=(/usr/local/lib/systemd/user /usr/lib/systemd/user "$runtime/systemd/generator.late")
+  printf '%s\n' "$out"
+  for dir in "${list[@]}"; do
+    [[ ${TYPESUGGEST_TEST_ISOLATED:-} == 1 && $dir != "$HOME"/* ]] && continue
+    printf '%s\n' "$dir"
+  done
+}
+
+# Scans the unit files and drop-ins in one directory. 0 = one uses the program,
+# 1 = none does, 2 = incomplete (a directory or file could not be read).
+scan_unit_dir() {
+  local dir=$1 file errs status
+  [[ -e $dir || -L $dir ]] || return 1
+  if [[ ! -d $dir || ! -r $dir || ! -x $dir ]]; then
+    unit_check_why="cannot read the unit directory $dir"
+    return 2
+  fi
+  errs="$(mktemp)" || {
+    unit_check_why="cannot create a temporary file"
+    return 2
+  }
+  while IFS= read -r file; do
+    case ${file#"$dir"/} in typesuggest.service | */typesuggest.service | typesuggest.service.d/*) continue ;; esac
+    status=0
+    file_commands_need_program "$file" || status=$?
+    if ((status != 1)); then
+      rm -f -- "$errs"
+      return "$status"
+    fi
+  done < <(find -L "$dir" -type f \( -name '*.service' -o -name '*.socket' -o -name '*.timer' -o -name '*.mount' -o -name '*.automount' -o -name '*.swap' -o -name '*.path' -o -name '*.target' -o -name '*.slice' -o -name '*.scope' -o -name '*.conf' \) -print 2>"$errs"; printf '%s\n' "$?" >"$errs.status")
+  status=$(cat "$errs.status" 2>/dev/null || echo 1)
+  if [[ $status != 0 || -s $errs ]]; then
+    unit_check_why="could not read everything under $dir ($(head -n1 "$errs"))"
+    rm -f -- "$errs" "$errs.status"
+    return 2
+  fi
+  rm -f -- "$errs" "$errs.status"
+  return 1
+}
+
+# Commands of every unit the user manager has loaded or knows (runtime, transient and
+# generated ones included), from `systemctl --user show`, in batches
+loaded_units_need_program() {
+  local list out unit units=() batch status i n
+  list="$(systemctl --user list-units --all --full --plain --no-legend 2>&1)" || {
+    unit_check_why="systemctl list-units failed"
+    return 2
+  }
+  out="$(systemctl --user list-unit-files --full --plain --no-legend 2>&1)" || {
+    unit_check_why="systemctl list-unit-files failed"
+    return 2
+  }
+  while read -r unit _; do
+    # Templates (foo@.service) cannot be shown; their files are read in the directory scan
+    [[ $unit == *.* && $unit != *@.* && $unit != typesuggest.service ]] && units+=("$unit")
+  done < <(printf '%s\n%s\n' "$list" "$out" | sed 's/^[^[:alnum:]_.@\\-]*//' | sort -u)
+  for ((i = 0; i < ${#units[@]}; i += 40)); do
+    batch=("${units[@]:i:40}")
+    out="$(systemctl --user show -- "${batch[@]}" 2>&1)" || {
+      unit_check_why="systemctl show failed for loaded units"
+      return 2
+    }
+    n="$(grep -c '^Id=' <<<"$out")"
+    if ((n != ${#batch[@]})); then
+      unit_check_why="systemctl show reported $n of ${#batch[@]} units (truncated output)"
+      return 2
+    fi
+    status=0
+    effective_commands_need_program "$out" || status=$?
+    ((status == 1)) || return "$status"
   done
   return 1
+}
+
+other_units_need_program() {
+  local dirs dir status
+  dirs="$(unit_search_dirs)" || {
+    unit_check_why="${unit_check_why:-systemd-analyze did not list the unit search path}"
+    return 2
+  }
+  while IFS= read -r dir; do
+    [[ -n $dir ]] || continue
+    status=0
+    scan_unit_dir "$dir" || status=$?
+    ((status == 1)) || return "$status"
+  done < <(printf '%s\n' "$dirs" | awk '!seen[$0]++')
+  loaded_units_need_program
 }
 
 # The program goes only if setup installed it (recorded, and still exactly that file),
@@ -485,7 +598,7 @@ if [[ -e $target || -L $target ]]; then
 fi
 case $unit_check_status in
   0)
-    printf 'Keeping %s (typesuggest.service still runs it).\n' "$target"
+    printf 'Keeping %s (a systemd user unit still runs it).\n' "$target"
     ;;
   2)
     printf '%sKeeping %s: cannot tell whether typesuggest.service still runs it (%s).%s\n' "$red" "$target" "$unit_check_why" "$reset"
