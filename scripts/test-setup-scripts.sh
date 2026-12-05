@@ -95,6 +95,17 @@ cat >"$bin/systemd-analyze" <<'EOF'
 [[ -e $STUB_DIR/fail_analyze ]] && exit 1
 cat "$STUB_DIR/analyze_paths"
 EOF
+cat >"$bin/mktemp" <<'EOF'
+#!/bin/bash
+# With STUB_FIXED_MKTEMP set, a plain `mktemp` returns that (created) path every time, so a
+# test can plant things at names derived from it; any other call is the real mktemp
+if [[ -n ${STUB_FIXED_MKTEMP:-} && $# -eq 0 ]]; then
+  : >>"$STUB_FIXED_MKTEMP"
+  echo "$STUB_FIXED_MKTEMP"
+  exit 0
+fi
+exec /usr/bin/mktemp "$@"
+EOF
 cat >"$bin/gum" <<'EOF'
 #!/bin/bash
 # Says yes to everything except deleting settings
@@ -123,7 +134,7 @@ cat >"$bin/jq" <<'EOF'
 #!/bin/bash
 sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "${@: -1}" | head -n1
 EOF
-chmod +x "$bin/systemctl" "$bin/systemd-analyze" "$bin/gum" "$bin/curl" "$bin/jq"
+chmod +x "$bin/mktemp" "$bin/systemctl" "$bin/systemd-analyze" "$bin/gum" "$bin/curl" "$bin/jq"
 
 # Fresh home with the stand-ins wired up. Sets $h (home) and $STUB_DIR.
 new_home() {
@@ -152,7 +163,7 @@ custom_unit() {
 }
 
 run_uninstall() {
-  out="$(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$h" XDG_RUNTIME_DIR="$h/run" XDG_CONFIG_DIRS="$h/xdgc" XDG_DATA_DIRS="$h/xdgd" TYPESUGGEST_TEST_ISOLATED=1 PATH="$bin:$PATH" STUB_DIR="$STUB_DIR" bash "$root/scripts/uninstall-typesuggest.sh" </dev/null 2>&1)"
+  out="$(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME "${uenv[@]}" TMPDIR="$h/tmp" HOME="$h" XDG_RUNTIME_DIR="$h/run" XDG_CONFIG_DIRS="$h/xdgc" XDG_DATA_DIRS="$h/xdgd" PATH="$bin:$PATH" STUB_DIR="$STUB_DIR" bash "$root/scripts/uninstall-typesuggest.sh" </dev/null 2>&1)"
   status=$?
 }
 run_install() {
@@ -164,6 +175,7 @@ exec_line() { # path argv...
   printf '{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }' "$1" "${*:2}"
 }
 
+uenv=(A_UNUSED=1)
 program_kept() { [[ -f $h/.local/bin/typesuggest ]]; }
 record_kept() { grep -q '^binary ' "$h/.local/state/typesuggest/owned-files" 2>/dev/null; }
 
@@ -412,6 +424,59 @@ printf 'Id=a.service\nExecStart=%s\nExecReload=%s\n' "$(exec_line /usr/bin/true 
 printf 'Id=b.socket\nExecStartPre=%s\n' "$(exec_line /usr/bin/true /usr/bin/true)" >"$STUB_DIR/show.b.socket"
 run_uninstall
 check "loaded units that do not use the program: program removed" test ! -e "$h/.local/bin/typesuggest"
+
+# Unit files as systemd reads them: continuations, comments, CRLF, legacy directives
+unit_case() { # name, file text (printf format); expects the program kept unless $3 = removed
+  new_home
+  install_recorded_program
+  # shellcheck disable=SC2059
+  printf "$2" >"$h/.config/systemd/user/tpl@.service"
+  run_uninstall
+  if [[ ${3:-kept} == removed ]]; then
+    check "$1: program removed" test ! -e "$h/.local/bin/typesuggest"
+  else
+    check "$1: program kept" program_kept
+    check "$1: record kept" record_kept
+  fi
+}
+unit_case "unloaded template, command on a continuation line" '[Service]\nExecStart=\\\n  %%h/.local/bin/typesuggest --inst %%i\n'
+unit_case "continuation with an interleaved comment" '[Service]\nExecStart=\\\n# a comment inside the continuation\n  %%h/.local/bin/typesuggest\n'
+unit_case "continuation with an interleaved semicolon comment" '[Service]\nExecStartPre=/usr/bin/true \\\n; note\n  %%h/.local/bin/typesuggest\n'
+unit_case "backslash at the end of the file" '[Service]\nExecStart=/opt/x/run \\'
+unit_case "CRLF line endings" '[Service]\r\nExecStart=%%h/.local/bin/typesuggest\r\n'
+unit_case "CRLF with a continuation" '[Service]\r\nExecStart=\\\r\n%%h/.local/bin/typesuggest\r\n'
+unit_case "legacy .include directive" '.include /opt/x/other.service\n[Service]\nExecStart=/opt/x/run\n'
+unit_case "unclosed quote" '[Service]\nExecStart=/opt/x/run "unterminated\n'
+unit_case "unknown specifier in the program" '[Service]\nExecStart=%%t/x/run\n'
+unit_case "indented key" '[Service]\n   ExecStop = %%h/.local/bin/typesuggest stop\n'
+unit_case "multi-line command of something else" '[Service]\nExecStart=/usr/bin/true \\\n  --flag \\\n  --other\n' removed
+
+# Temporary names: nothing is derived from another temporary path, and nothing is followed
+new_home
+install_recorded_program
+printf 'victim\n' >"$h/victim"
+want="$(sha256sum "$h/victim" | cut -d' ' -f1)"
+export STUB_FIXED_MKTEMP="$h/tmp/fixed"
+ln -s "$h/victim" "$h/tmp/fixed.status"
+printf '[Service]\nExecStart=/opt/x/run\n' >"$h/.config/systemd/user/o.service"
+run_uninstall
+check "planted link at a suffixed temp name: not followed" test "$(sha256sum "$h/victim" | cut -d' ' -f1)" == "$want"
+check "planted link at a suffixed temp name: scan still completes" test ! -e "$h/.local/bin/typesuggest"
+unset STUB_FIXED_MKTEMP
+check "no temporary files left behind" test -z "$(find "$h/tmp" -mindepth 1 ! -name fixed ! -name fixed.status)"
+
+# An isolation switch in the environment does not narrow the scan
+new_home
+install_recorded_program
+mkdir -p "$work/outside"
+printf '%s\n' "$work/outside" >"$STUB_DIR/analyze_paths"
+printf '[Service]\nExecStart=%s\n' "$h/.local/bin/typesuggest" >"$work/outside/x.service"
+uenv=(TYPESUGGEST_TEST_ISOLATED=1 TYPESUGGEST_TEST_ISOLATE=1)
+run_uninstall
+check "isolation variables are ignored: unit outside HOME still counts" program_kept
+uenv=(A_UNUSED=1)
+rm -rf "$work/outside"
+check "the shipped scripts contain no test switch" bash -c "! grep -n 'TYPESUGGEST_TEST' '$root/scripts/uninstall-typesuggest.sh' '$root/scripts/install-typesuggest.sh' '$root/scripts/typesuggest-unit-lib.sh'"
 
 # No unit at all: program removed
 new_home

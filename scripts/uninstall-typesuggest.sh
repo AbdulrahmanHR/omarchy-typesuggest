@@ -245,7 +245,11 @@ update_owned_records() {
   fi
 }
 
+scan_tmp="" # private directory for the unit scan, removed on exit
 acquire_lock
+trap '[[ -z $scan_tmp ]] || rm -rf -- "$scan_tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 # If the user manager can't be queried, nothing is known about the service: stop
 # before removing anything
@@ -395,37 +399,102 @@ effective_commands_need_program() {
   return 1
 }
 
-# The Exec* lines of one unit file or drop-in: a path or specifier this cannot resolve
-# is not assumed to be something else
-file_commands_need_program() {
-  local file=$1 line key val word rest status
-  [[ -f $file ]] || return 1
-  [[ -r $file ]] || {
+# Reads a unit file the way systemd does into the array unit_lines (logical lines): CRLF
+# is stripped, leading whitespace dropped, "#" and ";" comment lines skipped (also inside a
+# continuation), and a line ending in a backslash joined with the next one. Returns 2 (and
+# sets unit_check_why) for what it cannot fully understand: an unreadable file, a
+# continuation that runs into the end of the file, or a legacy ".include" directive.
+unit_lines=()
+read_unit_lines() {
+  local file=$1 raw trimmed cur="" cont=false
+  unit_lines=()
+  if [[ ! -r $file ]]; then
+    unit_check_why="cannot read $file"
+    return 2
+  fi
+  while IFS= read -r raw || [[ -n $raw ]]; do
+    raw=${raw%$'\r'}
+    trimmed=${raw#"${raw%%[![:space:]]*}"}
+    [[ $trimmed == [\#\;]* ]] && continue
+    if [[ $trimmed == .include* ]]; then
+      unit_check_why="$file uses the legacy .include directive"
+      return 2
+    fi
+    if $cont; then cur+=" "; else
+      cur=""
+      [[ -n $trimmed ]] || continue
+    fi
+    if [[ $trimmed == *\\ ]]; then
+      cur+=${trimmed%\\}
+      cont=true
+      continue
+    fi
+    cur+=$trimmed
+    unit_lines+=("$cur")
+    cont=false
+  done <"$file" || {
     unit_check_why="cannot read $file"
     return 2
   }
-  while IFS= read -r line || [[ -n $line ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
+  if $cont; then
+    unit_check_why="$file ends in the middle of a line continuation"
+    return 2
+  fi
+  return 0
+}
+
+# Succeeds if the quotes in $1 are closed (backslash escapes the next character)
+quotes_closed() {
+  local str=$1 i ch q=""
+  for ((i = 0; i < ${#str}; i++)); do
+    ch=${str:i:1}
+    if [[ $ch == '\' ]]; then
+      ((i++))
+    elif [[ -n $q ]]; then
+      [[ $ch == "$q" ]] && q=""
+    elif [[ $ch == '"' || $ch == "'" ]]; then
+      q=$ch
+    fi
+  done
+  [[ -z $q ]]
+}
+
+# The Exec* lines of one unit file or drop-in. A command this cannot fully understand
+# (unclosed quote, a variable or unknown specifier in the program, a continuation that
+# does not end) is not assumed to be harmless.
+file_commands_need_program() {
+  local file=$1 line key val word rest status
+  [[ -f $file ]] || return 1
+  read_unit_lines "$file" || return 2
+  for line in "${unit_lines[@]}"; do
+    [[ $line == *=* ]] || continue
     key=${line%%=*}
+    key=${key%"${key##*[![:space:]]}"}
+    [[ $key == Exec* ]] || continue
     val=${line#*=}
-    [[ $line == *=* && $key == Exec* ]] || continue
-    while [[ $val == [-@+!:]* || $val == [[:space:]]* ]]; do val=${val:1}; done # modifiers such as - or @
+    val=${val#"${val%%[![:space:]]*}"}
+    while [[ $val == [-@+!:]* ]]; do val=${val:1}; done # modifiers such as - or @
     val="${val//%h/$HOME}"
     val="${val//\$HOME/$HOME}"
     [[ -n $val ]] || continue
-    word="${val%%[[:space:]]*}"
-    word="${word//\"/}"
-    rest=""
-    [[ $val == *[[:space:]]* ]] && rest="${val#*[[:space:]]}"
-    if [[ $word == *[%\$]* ]] && { $wrapper_uncertain || grep -qiF -e "$target" <<<"$val"; }; then
-      unit_check_why="the $key in $file uses a variable this cannot resolve ($word)"
+    if ! quotes_closed "$val"; then
+      unit_check_why="the $key in $file has an unclosed quote"
       return 2
     fi
-    [[ $word == *[%\$]* ]] && continue # another unit's own variable: not the program
+    word="${val%%[[:space:]]*}"
+    word="${word//\"/}"
+    word="${word//\'/}"
+    rest=""
+    [[ $val == *[[:space:]]* ]] && rest="${val#*[[:space:]]}"
+    word="${word//%%/%}"
+    if [[ $word == *[%\$]* ]]; then
+      unit_check_why="the $key in $file runs $word, which this cannot resolve"
+      return 2
+    fi
     status=0
     command_needs_program "$word" "$rest" "the $key in $file" || status=$?
     ((status == 1)) || return "$status"
-  done <"$file"
+  done
   return 1
 }
 
@@ -480,8 +549,8 @@ unit_program_check() {
 
 # The directories the user manager loads units from, one per line: what
 # `systemd-analyze --user unit-paths` reports, plus the documented search path (systemd.unit(5))
-# in case it leaves one out. A failed or empty answer is an incomplete check.
-# TYPESUGGEST_TEST_ISOLATED=1 (tests only) drops the documented directories outside $HOME.
+# in case it leaves one out. A failed or empty answer is an incomplete check. Nothing in
+# the environment narrows this list (XDG_* and HOME only name more directories).
 unit_search_dirs() {
   local out dir runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}" d list=()
   out="$(systemd-analyze --user unit-paths 2>&1)" || {
@@ -502,7 +571,6 @@ unit_search_dirs() {
   list+=(/usr/local/lib/systemd/user /usr/lib/systemd/user "$runtime/systemd/generator.late")
   printf '%s\n' "$out"
   for dir in "${list[@]}"; do
-    [[ ${TYPESUGGEST_TEST_ISOLATED:-} == 1 && $dir != "$HOME"/* ]] && continue
     printf '%s\n' "$dir"
   done
 }
@@ -510,32 +578,31 @@ unit_search_dirs() {
 # Scans the unit files and drop-ins in one directory. 0 = one uses the program,
 # 1 = none does, 2 = incomplete (a directory or file could not be read).
 scan_unit_dir() {
-  local dir=$1 file errs status
+  local dir=$1 file status find_status
   [[ -e $dir || -L $dir ]] || return 1
   if [[ ! -d $dir || ! -r $dir || ! -x $dir ]]; then
     unit_check_why="cannot read the unit directory $dir"
     return 2
   fi
-  errs="$(mktemp)" || {
-    unit_check_why="cannot create a temporary file"
+  # One private directory holds the file list and the error output (created exclusively)
+  if [[ -z $scan_tmp ]]; then
+    scan_tmp="$(mktemp -d)" || {
+      unit_check_why="cannot create a temporary directory"
+      return 2
+    }
+  fi
+  find_status=0
+  find -L "$dir" -type f \( -name '*.service' -o -name '*.socket' -o -name '*.timer' -o -name '*.mount' -o -name '*.automount' -o -name '*.swap' -o -name '*.path' -o -name '*.target' -o -name '*.slice' -o -name '*.scope' -o -name '*.conf' \) -print >"$scan_tmp/files" 2>"$scan_tmp/errors" || find_status=$?
+  if ((find_status != 0)) || [[ -s $scan_tmp/errors ]]; then
+    unit_check_why="could not read everything under $dir ($(head -n1 "$scan_tmp/errors"))"
     return 2
-  }
+  fi
   while IFS= read -r file; do
     case ${file#"$dir"/} in typesuggest.service | */typesuggest.service | typesuggest.service.d/*) continue ;; esac
     status=0
     file_commands_need_program "$file" || status=$?
-    if ((status != 1)); then
-      rm -f -- "$errs"
-      return "$status"
-    fi
-  done < <(find -L "$dir" -type f \( -name '*.service' -o -name '*.socket' -o -name '*.timer' -o -name '*.mount' -o -name '*.automount' -o -name '*.swap' -o -name '*.path' -o -name '*.target' -o -name '*.slice' -o -name '*.scope' -o -name '*.conf' \) -print 2>"$errs"; printf '%s\n' "$?" >"$errs.status")
-  status=$(cat "$errs.status" 2>/dev/null || echo 1)
-  if [[ $status != 0 || -s $errs ]]; then
-    unit_check_why="could not read everything under $dir ($(head -n1 "$errs"))"
-    rm -f -- "$errs" "$errs.status"
-    return 2
-  fi
-  rm -f -- "$errs" "$errs.status"
+    ((status == 1)) || return "$status"
+  done <"$scan_tmp/files"
   return 1
 }
 
