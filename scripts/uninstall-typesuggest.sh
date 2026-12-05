@@ -314,19 +314,120 @@ else
   ((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
 fi
 
-# Whether a typesuggest.service that is still there runs the program at $target. Fails
-# closed: 0 = it does, 1 = positively established that no retained unit runs it (there
-# is none, or its effective commands are known and none is the program), 2 = cannot tell
-# (systemd does not report the effective command, or it goes through a wrapper or an
-# interpreter this cannot follow). Sets unit_check_why for 2.
+# Fail-closed checks of whether a command still needs the program at $target. Each
+# returns 0 = it needs it, 1 = positively does not, 2 = cannot tell (and sets
+# unit_check_why). Any command property counts, not only ExecStart: ExecStartPre,
+# ExecStartPost, ExecCondition, ExecReload, ExecStop, ExecStopPost and the Ex variants.
 unit_check_why=""
+target_resolved=""
+# Whether a command that runs an interpreter or wrapper counts as "cannot tell". It does
+# for typesuggest.service; for other units only a mention of the program does.
+wrapper_uncertain=true
+# command_needs_program <path> <argument text after argv[0]> <where>
+command_needs_program() {
+  local path=$1 args=$2 where=$3 have base
+  if [[ $path != /* ]]; then
+    if $wrapper_uncertain || grep -qiF -e typesuggest <<<"$path $args"; then
+      unit_check_why="$where runs $path, which is not an absolute path"
+      return 2
+    fi
+    return 1
+  fi
+  [[ $path == "$target" ]] && return 0
+  have="$(readlink -f -- "$path" 2>/dev/null || printf '%s' "$path")"
+  [[ $have == "$target_resolved" ]] && return 0
+  base="${have##*/}"
+  $wrapper_uncertain && case $base in
+    sh | bash | dash | zsh | fish | ksh | env | python* | perl* | ruby* | node | busybox | systemd-run | flatpak | nice | ionice | setsid | exec | timeout | stdbuf | xargs | flock | sudo | doas | runuser | su | script)
+      unit_check_why="$where runs $path, which may start the program indirectly"
+      return 2
+      ;;
+  esac
+  if [[ -f $have && -r $have ]] && [[ "$(head -c 2 -- "$have" 2>/dev/null)" == '#!' ]] &&
+    grep -qiF -e typesuggest -- "$have" 2>/dev/null; then
+    unit_check_why="$where runs the script $path, which mentions typesuggest"
+    return 2
+  fi
+  if [[ -n $args ]] && { grep -qiF -e typesuggest <<<"$args" || grep -qF -e "$target_resolved" <<<"$args"; }; then
+    unit_check_why="$where passes typesuggest as an argument to $path"
+    return 2
+  fi
+  return 1
+}
+
+# The Exec* properties systemd reports (effective: drop-ins and overrides included)
+# in $1, the full `systemctl show` output. Every command property is parsed.
+effective_commands_need_program() {
+  local line key val entry path argv args status
+  while IFS= read -r line; do
+    key=${line%%=*}
+    val=${line#*=}
+    [[ $key == Exec* && $key != ExecMain* && -n $val ]] || continue
+    if ! grep -q 'path=' <<<"$val"; then
+      unit_check_why="systemd reports $key in a form this cannot read"
+      return 2
+    fi
+    while IFS= read -r entry; do
+      path="$(sed -n 's/.*path=\([^ ;]*\).*/\1/p' <<<"$entry")"
+      argv="$(sed -n 's/.*argv\[\]=\([^;]*\).*/\1/p' <<<"$entry")"
+      if [[ -z $path ]]; then
+        unit_check_why="systemd reports a $key entry without a program"
+        return 2
+      fi
+      args="${argv#* }"
+      [[ $args == "$argv" ]] && args=""
+      status=0
+      command_needs_program "$path" "$args" "$key" || status=$?
+      ((status == 1)) || return "$status"
+    done < <(grep -o '{[^}]*}' <<<"$val")
+  done <<<"$1"
+  return 1
+}
+
+# The Exec* lines of one unit file or drop-in: a path or specifier this cannot resolve
+# is not assumed to be something else
+file_commands_need_program() {
+  local file=$1 line key val word rest status
+  [[ -f $file ]] || return 1
+  [[ -r $file ]] || {
+    unit_check_why="cannot read $file"
+    return 2
+  }
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    key=${line%%=*}
+    val=${line#*=}
+    [[ $line == *=* && $key == Exec* ]] || continue
+    while [[ $val == [-@+!:]* || $val == [[:space:]]* ]]; do val=${val:1}; done # modifiers such as - or @
+    val="${val//%h/$HOME}"
+    val="${val//\$HOME/$HOME}"
+    [[ -n $val ]] || continue
+    word="${val%%[[:space:]]*}"
+    word="${word//\"/}"
+    rest=""
+    [[ $val == *[[:space:]]* ]] && rest="${val#*[[:space:]]}"
+    if [[ $word == *[%\$]* ]] && { $wrapper_uncertain || grep -qiF -e typesuggest <<<"$val"; }; then
+      unit_check_why="the $key in $file uses a variable this cannot resolve ($word)"
+      return 2
+    fi
+    [[ $word == *[%\$]* ]] && continue # another unit's own variable: not the program
+    status=0
+    command_needs_program "$word" "$rest" "the $key in $file" || status=$?
+    ((status == 1)) || return "$status"
+  done <"$file"
+  return 1
+}
+
+# Whether a typesuggest.service that is still there needs the program at $target, or any
+# other unit file in the user unit directories runs it. 0 = needs it, 1 = positively
+# established that nothing does, 2 = cannot tell.
 unit_program_check() {
-  local out line key val load="" frag="" dropins="" exec_line="" have_file=false present=true
-  local want have path args base file exec execs=()
+  local out line key val load="" frag="" dropins="" have_file=false file status dir
   unit_check_why=""
-  want="$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")"
+  wrapper_uncertain=true
+  target_resolved="$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")"
   [[ -e $service_file || -L $service_file ]] && have_file=true
-  out="$(systemctl --user show -p LoadState -p FragmentPath -p DropInPaths -p ExecStart -- typesuggest.service 2>/dev/null)" || {
+  out="$(systemctl --user show -- typesuggest.service 2>/dev/null)" || {
     unit_check_why="systemd did not answer"
     return 2
   }
@@ -337,77 +438,39 @@ unit_program_check() {
       LoadState) load=$val ;;
       FragmentPath) frag=$val ;;
       DropInPaths) dropins=$val ;;
-      ExecStart) exec_line+="$val " ;;
     esac
   done <<<"$out"
   if [[ -z $load ]]; then
     unit_check_why="systemd did not report the unit's state"
     return 2
   fi
-  # No unit file, no drop-in and systemd does not know the unit: nothing is retained
-  if ! $unit_kept && ! $have_file && [[ -z $dropins && -z $frag ]] && [[ $load == not-found || $load == masked ]]; then
-    present=false
-  fi
-  $present || return 1
-
-  # The commands systemd would run: each "path=..." entry and the arguments after argv[0]
-  while IFS= read -r path; do
-    [[ -n $path ]] && execs+=("$path")
-  done < <(grep -o 'path=[^ ;]*' <<<"$exec_line" | sed 's/^path=//')
-  if ((${#execs[@]} == 0)); then
-    unit_check_why="systemd reports no ExecStart for the unit"
-    return 2
-  fi
-  for path in "${execs[@]}"; do
-    if [[ $path != /* ]]; then
-      unit_check_why="its ExecStart ($path) is not an absolute path"
+  # A unit that is there (file, drop-in, kept, or known to systemd): every command property
+  if $unit_kept || $have_file || [[ -n $dropins || -n $frag ]] || [[ $load != not-found && $load != masked ]]; then
+    status=0
+    effective_commands_need_program "$out" || status=$?
+    ((status == 1)) || return "$status"
+    # The unit file and its drop-ins as files too, in case systemd reports them differently
+    for file in $dropins "$frag" "$service_file" "$service_file".d/*.conf /etc/systemd/user/typesuggest.service.d/*.conf; do
+      [[ -n $file && -f $file ]] || continue
+      status=0
+      file_commands_need_program "$file" || status=$?
+      ((status == 1)) || return "$status"
+    done
+    if ! grep -q '^Exec[A-Za-z]*=.\+' <<<"$out" && [[ $load == loaded ]]; then
+      unit_check_why="systemd reports no command for the unit"
       return 2
     fi
-    [[ $path == "$target" ]] && return 0
-    have="$(readlink -f -- "$path" 2>/dev/null || printf '%s' "$path")"
-    [[ $have == "$want" ]] && return 0
-    base="${have##*/}"
-    case $base in
-      sh | bash | dash | zsh | fish | ksh | env | python* | perl* | ruby* | node | busybox | systemd-run | flatpak | nice | ionice | setsid | exec | timeout | stdbuf)
-        unit_check_why="its ExecStart runs $path, which may start the program indirectly"
-        return 2
-        ;;
-    esac
-    # A script: it may start the program, so it is read for it
-    if [[ -f $have && -r $have ]] && [[ "$(head -c 2 -- "$have" 2>/dev/null)" == '#!' ]]; then
-      if grep -qiF -e typesuggest -- "$have" 2>/dev/null; then
-        unit_check_why="its ExecStart runs the script $path, which mentions typesuggest"
-        return 2
-      fi
-    fi
-  done
-  # Arguments after the first word (argv[0]) that name the program: a wrapper
-  args="$(grep -o 'argv\[\]=[^;]*' <<<"$exec_line" | sed 's/^argv\[\]=//; s/^[^ ]* *//')"
-  if [[ -n $args ]] && grep -qiF -e typesuggest <<<"$args"; then
-    unit_check_why="its ExecStart passes typesuggest as an argument to another program"
-    return 2
   fi
-
-  # The unit file's own ExecStart lines (the effective command above already covers
-  # drop-ins): a path this cannot resolve is not assumed to be something else
-  for file in "$frag" "$service_file"; do
-    [[ -n $file && -f $file ]] || continue
-    while IFS== read -r key val; do
-      [[ $key == ExecStart ]] || continue
-      while [[ $val == [-@+!:]* || $val == [[:space:]]* ]]; do val=${val:1}; done # modifiers such as - or @
-      val="${val//%h/$HOME}"
-      val="${val//\$HOME/$HOME}"
-      exec="${val%%[[:space:]]*}"
-      exec="${exec//\"/}"
-      [[ -n $exec ]] || continue
-      if [[ $exec == *[%\$]* ]]; then
-        unit_check_why="the ExecStart in $file uses a variable this cannot resolve ($exec)"
-        return 2
-      fi
-      [[ $exec == "$target" ]] && return 0
-      have="$(readlink -f -- "$exec" 2>/dev/null || printf '%s' "$exec")"
-      [[ $have == "$want" ]] && return 0
-    done <"$file"
+  # Any other unit in the user unit directories whose commands could use the program
+  wrapper_uncertain=false
+  for dir in "$config_home/systemd/user" "$HOME/.local/share/systemd/user" /etc/systemd/user /usr/lib/systemd/user; do
+    [[ -d $dir ]] || continue
+    while IFS= read -r file; do
+      case ${file#"$dir"/} in typesuggest.service | */typesuggest.service | typesuggest.service.d/*) continue ;; esac
+      status=0
+      file_commands_need_program "$file" || status=$?
+      ((status == 1)) || return "$status"
+    done < <(find "$dir" \( -name '*.service' -o -name '*.conf' -o -name '*.timer' \) \( -type f -o -type l \) 2>/dev/null)
   done
   return 1
 }

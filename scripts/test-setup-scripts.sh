@@ -39,14 +39,18 @@ bin="$work/stubs"
 mkdir -p "$bin"
 cat >"$bin/systemctl" <<'EOF'
 #!/bin/bash
-# $STUB_DIR/show.<unit> holds the properties `show` prints; fail_exec makes any
-# query that asks for ExecStart fail; other commands are logged and succeed
+# $STUB_DIR/show.<unit> holds the properties `show` prints (all of them when no -p is
+# given); fail_exec makes the full query fail; other commands are logged and succeed
 args="$*"
 echo "$args" >>"$STUB_DIR/systemctl.log"
 if [[ $2 == show ]]; then
   unit="${*: -1}"
-  [[ $args == *ExecStart* && -e $STUB_DIR/fail_exec ]] && exit 1
+  [[ $args != *" -p "* && -e $STUB_DIR/fail_exec ]] && exit 1
   [[ -e $STUB_DIR/fail_show ]] && exit 1
+  if [[ $args != *" -p "* ]]; then
+    cat "$STUB_DIR/show.$unit"
+    exit 0
+  fi
   want=" $* "
   while IFS= read -r line; do
     key=${line%%=*}
@@ -107,6 +111,8 @@ custom_unit() {
   local exec_line=$1 frag="$h/.config/systemd/user/typesuggest.service"
   printf '[Service]\nExecStart=/opt/custom/run\n' >"$frag"
   printf 'LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nFragmentPath=%s\nDropInPaths=\nExecStart=%s\n' "$frag" "$exec_line" >"$STUB_DIR/show.typesuggest.service"
+  # Further lines systemd reports (other command properties), e.g. "ExecReload=..."
+  [[ -z ${2:-} ]] || printf '%s\n' "$2" >>"$STUB_DIR/show.typesuggest.service"
 }
 
 run_uninstall() {
@@ -194,6 +200,89 @@ run_uninstall
 check "unit runs something else: program removed" test ! -e "$h/.local/bin/typesuggest"
 check "unit runs something else: record dropped" test ! -e "$h/.local/state/typesuggest/owned-files"
 check "unit runs something else: unit file kept" test -f "$h/.config/systemd/user/typesuggest.service"
+
+# Any lifecycle command that uses the program keeps it, not only ExecStart
+mine="$(exec_line /opt/custom/run /opt/custom/run)"
+for prop in ExecStartPre ExecStartPost ExecCondition ExecReload ExecStop ExecStopPost ExecStartEx ExecStartPreEx ExecReloadEx ExecStopEx; do
+  new_home
+  install_recorded_program
+  prog="$h/.local/bin/typesuggest"
+  custom_unit "$mine" "$prop=$(exec_line "$prog" "$prog" --flag)"
+  run_uninstall
+  check "$prop uses the program: program kept" program_kept
+  check "$prop uses the program: record kept" record_kept
+  check "$prop uses the program: says so" grep -q "still runs it" <<<"$out"
+done
+# ... through a symlink, or only as an argument, or in a form this cannot read
+new_home
+install_recorded_program
+ln -s "$h/.local/bin/typesuggest" "$h/link"
+custom_unit "$mine" "ExecReload=$(exec_line "$h/link" "$h/link")"
+run_uninstall
+check "ExecReload through a symlink: program kept" program_kept
+new_home
+install_recorded_program
+custom_unit "$mine" "ExecStartPre=$(exec_line /opt/custom/pre /opt/custom/pre --use typesuggest)"
+run_uninstall
+check "ExecStartPre naming typesuggest in an argument: program kept" program_kept
+new_home
+install_recorded_program
+custom_unit "$mine" "ExecStop=garbage that is not a command"
+run_uninstall
+check "unreadable ExecStop: program kept" program_kept
+check "unreadable ExecStop: record kept" record_kept
+new_home
+install_recorded_program
+custom_unit "$mine" "ExecStopPost=$(exec_line /usr/bin/env /usr/bin/env true)"
+run_uninstall
+check "ExecStopPost through env: program kept" program_kept
+# Lifecycle commands that use something else do not keep it
+new_home
+install_recorded_program
+custom_unit "$mine" "ExecStartPre=$(exec_line /usr/bin/true /usr/bin/true)
+ExecReload=$(exec_line /usr/bin/true /usr/bin/true -x)
+ExecMainPID=0"
+run_uninstall
+check "lifecycle commands of something else: program removed" test ! -e "$h/.local/bin/typesuggest"
+
+# A drop-in that adds ExecStartPre, read from the file (effective output does not show it)
+new_home
+install_recorded_program
+custom_unit "$mine"
+mkdir -p "$h/.config/systemd/user/typesuggest.service.d"
+printf '[Service]\nExecStartPre=%%h/.local/bin/typesuggest --check\n' >"$h/.config/systemd/user/typesuggest.service.d/pre.conf"
+run_uninstall
+check "drop-in adds ExecStartPre: program kept" program_kept
+check "drop-in adds ExecStartPre: record kept" record_kept
+# The same drop-in as systemd reports it
+new_home
+install_recorded_program
+custom_unit "$mine" "ExecStartPre=$(exec_line "$h/.local/bin/typesuggest" "$h/.local/bin/typesuggest" --check)"
+mkdir -p "$h/.config/systemd/user/typesuggest.service.d"
+printf '[Service]\nExecStartPre=/opt/x/other\n' >"$h/.config/systemd/user/typesuggest.service.d/pre.conf"
+run_uninstall
+check "effective ExecStartPre with a drop-in: program kept" program_kept
+# A drop-in with a variable this cannot resolve
+new_home
+install_recorded_program
+custom_unit "$mine"
+mkdir -p "$h/.config/systemd/user/typesuggest.service.d"
+printf '[Service]\nExecReload=${PROG} reload\n' >"$h/.config/systemd/user/typesuggest.service.d/r.conf"
+run_uninstall
+check "drop-in with an unresolvable ExecReload: program kept" program_kept
+
+# Another unit that uses the program, with or without a typesuggest.service of its own
+new_home
+install_recorded_program
+printf '[Service]\nExecStart=%%h/.local/bin/typesuggest --daemon\n' >"$h/.config/systemd/user/other.service"
+run_uninstall
+check "another unit runs the program: program kept" program_kept
+check "another unit runs the program: record kept" record_kept
+new_home
+install_recorded_program
+printf '[Service]\nExecStartPost=/opt/x/notify\nExecStop=/usr/bin/true\n' >"$h/.config/systemd/user/other.service"
+run_uninstall
+check "another unit that does not use the program: program removed" test ! -e "$h/.local/bin/typesuggest"
 
 # No unit at all: program removed
 new_home
