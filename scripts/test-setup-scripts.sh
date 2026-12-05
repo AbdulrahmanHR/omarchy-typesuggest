@@ -79,7 +79,12 @@ case $mode in
 esac
 exit 0
 EOF
-chmod +x "$bin/systemctl" "$bin/gum" "$bin/curl"
+# The installer reads the version with `jq -r .version manifest.json`; CI has no jq
+cat >"$bin/jq" <<'EOF'
+#!/bin/bash
+sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "${@: -1}" | head -n1
+EOF
+chmod +x "$bin/systemctl" "$bin/gum" "$bin/curl" "$bin/jq"
 
 # Fresh home with the stand-ins wired up. Sets $h (home) and $STUB_DIR.
 new_home() {
