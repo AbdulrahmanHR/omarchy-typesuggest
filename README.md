@@ -172,7 +172,8 @@ confirm. Then it:
    [App compatibility](typesuggest/README.md#-app-compatibility)).
 
 It stops at the first failed step. The binary is the only download, nothing is
-piped into a shell, and nothing outside the files listed above is changed.
+piped into a shell (it is limited to 64 MiB and to a bounded time, and a stalled
+transfer is abandoned), and nothing outside the files listed above is changed.
 Prebuilt binaries are x86_64 only; on other machines build from source.
 
 ## Remove

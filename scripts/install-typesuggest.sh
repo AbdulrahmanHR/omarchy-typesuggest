@@ -608,8 +608,26 @@ tmp="$(mktemp -d)"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
-run curl -fL --proto '=https' --tlsv1.2 -o "$tmp/typesuggest" "$url" ||
-  fail "The download failed. Nothing was changed."
+# The download is bounded in time and size before anything is hashed: connecting, the
+# whole transfer, a stall (under 10 KB/s for 30 s) and the size each have a limit, and
+# the file-size limit of the curl process stops a transfer whose size is not announced.
+# The program is about 13 MB; the cap leaves room to grow.
+max_download_bytes=67108864
+download_program() {
+  (
+    ulimit -f $((max_download_bytes / 1024 + 1)) || exit 1
+    exec curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout 20 --max-time 300 --speed-limit 10240 --speed-time 30 \
+      --max-filesize "$max_download_bytes" -o "$tmp/typesuggest" "$url"
+  )
+}
+run download_program ||
+  fail "The download failed or exceeded its time or size limit. Nothing was changed."
+downloaded_bytes="$(stat -c %s -- "$tmp/typesuggest" 2>/dev/null || echo 0)"
+if ((downloaded_bytes == 0 || downloaded_bytes > max_download_bytes)); then
+  rm -f -- "$tmp/typesuggest"
+  fail "The download is empty or larger than $max_download_bytes bytes. Nothing was changed."
+fi
 actual_sha="$(sha256sum "$tmp/typesuggest" | cut -d' ' -f1)"
 [[ $actual_sha == "$expected_sha" ]] ||
   fail "Checksum mismatch (got $actual_sha). Refusing to install; nothing was changed."

@@ -100,6 +100,7 @@ check "command line tests" cargo test --locked --test cli
 check "versions match" versions_match
 check "manifest.json is valid JSON" manifest_is_json
 check "plugin scripts" scripts_parse
+check "setup scripts (isolated)" "$root/scripts/test-setup-scripts.sh"
 if ((data)); then
   check "proper_nouns.txt rebuilds the same" proper_nouns_reproduce
 fi

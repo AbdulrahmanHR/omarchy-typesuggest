@@ -314,21 +314,82 @@ else
   ((unit_status == 2)) || resolved_owned+=("systemd-unit $service_file")
 fi
 
-# Programs typesuggest.service runs, one per line, with %h and symlinks resolved: the
-# effective ExecStart from systemd, and the ExecStart lines of its unit file
-unit_exec_programs() {
-  local out line frag key val file exec
-  out="$(systemctl --user show -p ExecStart -p FragmentPath -- typesuggest.service 2>/dev/null)" || return 0
-  frag=""
+# Whether a typesuggest.service that is still there runs the program at $target. Fails
+# closed: 0 = it does, 1 = positively established that no retained unit runs it (there
+# is none, or its effective commands are known and none is the program), 2 = cannot tell
+# (systemd does not report the effective command, or it goes through a wrapper or an
+# interpreter this cannot follow). Sets unit_check_why for 2.
+unit_check_why=""
+unit_program_check() {
+  local out line key val load="" frag="" dropins="" exec_line="" have_file=false present=true
+  local want have path args base file exec execs=()
+  unit_check_why=""
+  want="$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")"
+  [[ -e $service_file || -L $service_file ]] && have_file=true
+  out="$(systemctl --user show -p LoadState -p FragmentPath -p DropInPaths -p ExecStart -- typesuggest.service 2>/dev/null)" || {
+    unit_check_why="systemd did not answer"
+    return 2
+  }
   while IFS= read -r line; do
-    case $line in
-      ExecStart=*)
-        exec="${line#*path=}"
-        [[ $exec != "$line" ]] && printf '%s\n' "${exec%% *}"
-        ;;
-      FragmentPath=*) frag=${line#FragmentPath=} ;;
+    key=${line%%=*}
+    val=${line#*=}
+    case $key in
+      LoadState) load=$val ;;
+      FragmentPath) frag=$val ;;
+      DropInPaths) dropins=$val ;;
+      ExecStart) exec_line+="$val " ;;
     esac
   done <<<"$out"
+  if [[ -z $load ]]; then
+    unit_check_why="systemd did not report the unit's state"
+    return 2
+  fi
+  # No unit file, no drop-in and systemd does not know the unit: nothing is retained
+  if ! $unit_kept && ! $have_file && [[ -z $dropins && -z $frag ]] && [[ $load == not-found || $load == masked ]]; then
+    present=false
+  fi
+  $present || return 1
+
+  # The commands systemd would run: each "path=..." entry and the arguments after argv[0]
+  while IFS= read -r path; do
+    [[ -n $path ]] && execs+=("$path")
+  done < <(grep -o 'path=[^ ;]*' <<<"$exec_line" | sed 's/^path=//')
+  if ((${#execs[@]} == 0)); then
+    unit_check_why="systemd reports no ExecStart for the unit"
+    return 2
+  fi
+  for path in "${execs[@]}"; do
+    if [[ $path != /* ]]; then
+      unit_check_why="its ExecStart ($path) is not an absolute path"
+      return 2
+    fi
+    [[ $path == "$target" ]] && return 0
+    have="$(readlink -f -- "$path" 2>/dev/null || printf '%s' "$path")"
+    [[ $have == "$want" ]] && return 0
+    base="${have##*/}"
+    case $base in
+      sh | bash | dash | zsh | fish | ksh | env | python* | perl* | ruby* | node | busybox | systemd-run | flatpak | nice | ionice | setsid | exec | timeout | stdbuf)
+        unit_check_why="its ExecStart runs $path, which may start the program indirectly"
+        return 2
+        ;;
+    esac
+    # A script: it may start the program, so it is read for it
+    if [[ -f $have && -r $have ]] && [[ "$(head -c 2 -- "$have" 2>/dev/null)" == '#!' ]]; then
+      if grep -qiF -e typesuggest -- "$have" 2>/dev/null; then
+        unit_check_why="its ExecStart runs the script $path, which mentions typesuggest"
+        return 2
+      fi
+    fi
+  done
+  # Arguments after the first word (argv[0]) that name the program: a wrapper
+  args="$(grep -o 'argv\[\]=[^;]*' <<<"$exec_line" | sed 's/^argv\[\]=//; s/^[^ ]* *//')"
+  if [[ -n $args ]] && grep -qiF -e typesuggest <<<"$args"; then
+    unit_check_why="its ExecStart passes typesuggest as an argument to another program"
+    return 2
+  fi
+
+  # The unit file's own ExecStart lines (the effective command above already covers
+  # drop-ins): a path this cannot resolve is not assumed to be something else
   for file in "$frag" "$service_file"; do
     [[ -n $file && -f $file ]] || continue
     while IFS== read -r key val; do
@@ -338,36 +399,45 @@ unit_exec_programs() {
       val="${val//\$HOME/$HOME}"
       exec="${val%%[[:space:]]*}"
       exec="${exec//\"/}"
-      [[ -z $exec ]] || printf '%s\n' "$exec"
+      [[ -n $exec ]] || continue
+      if [[ $exec == *[%\$]* ]]; then
+        unit_check_why="the ExecStart in $file uses a variable this cannot resolve ($exec)"
+        return 2
+      fi
+      [[ $exec == "$target" ]] && return 0
+      have="$(readlink -f -- "$exec" 2>/dev/null || printf '%s' "$exec")"
+      [[ $have == "$want" ]] && return 0
     done <"$file"
   done
-}
-
-# Succeeds if typesuggest.service, as it stands, runs the program at $target
-unit_runs_target() {
-  local want have cand
-  want="$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")"
-  while IFS= read -r cand; do
-    [[ -n $cand ]] || continue
-    [[ $cand == "$target" ]] && return 0
-    have="$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")"
-    [[ $have == "$want" ]] && return 0
-  done < <(unit_exec_programs)
   return 1
 }
 
 # The program goes only if setup installed it (recorded, and still exactly that file),
-# and not while a typesuggest.service that is still there runs it
-if [[ -e $target || -L $target ]] && { $unit_kept || [[ -e $service_file || -L $service_file ]]; } && unit_runs_target; then
-  printf 'Keeping %s (typesuggest.service still runs it).\n' "$target"
-else
-  remove_owned_file "binary" "$target"
-  program_status=$?
-  ((program_status == 2)) || resolved_owned+=("binary $target")
-  if ((program_status == 1)) && [[ -e $target || -L $target ]]; then
-    printf 'If you installed it yourself, remove it yourself when you no longer need it: rm %s\n' "$target"
-  fi
+# and only when it is positively established that no typesuggest.service that is still
+# there runs it. If that cannot be established, the program and its record are kept.
+unit_check_status=1
+if [[ -e $target || -L $target ]]; then
+  unit_program_check
+  unit_check_status=$?
 fi
+case $unit_check_status in
+  0)
+    printf 'Keeping %s (typesuggest.service still runs it).\n' "$target"
+    ;;
+  2)
+    printf '%sKeeping %s: cannot tell whether typesuggest.service still runs it (%s).%s\n' "$red" "$target" "$unit_check_why" "$reset"
+    printf 'Once you know it is not needed, remove it yourself: rm %s\n' "$target"
+    failures+=("check whether typesuggest.service runs $target")
+    ;;
+  *)
+    remove_owned_file "binary" "$target"
+    program_status=$?
+    ((program_status == 2)) || resolved_owned+=("binary $target")
+    if ((program_status == 1)) && [[ -e $target || -L $target ]]; then
+      printf 'If you installed it yourself, remove it yourself when you no longer need it: rm %s\n' "$target"
+    fi
+    ;;
+esac
 if $unit_kept; then
   printf 'Your own typesuggest.service is untouched.\n'
 fi
