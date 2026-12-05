@@ -360,6 +360,8 @@ install_recorded_program
 printf '[Socket]\nListenStream=/run/x\nExecStartPre=%%h/.local/bin/typesuggest --pre\n' >"$h/.config/systemd/user/foo.socket"
 run_uninstall
 check "socket unit file with ExecStartPre: program kept" program_kept
+# File permissions do not stop root (CI runs as root), so these run only as a normal user
+if ((EUID != 0)); then
 new_home
 install_recorded_program
 printf '[Service]\nExecStart=/opt/x/run\n' >"$h/.config/systemd/user/unreadable.service"
@@ -384,6 +386,7 @@ chmod 000 "$h/extra"
 run_uninstall
 check "unreadable unit directory: program kept" program_kept
 chmod 700 "$h/extra"
+fi
 for f in fail_analyze fail_list fail_batch truncate_batch; do
   new_home
   install_recorded_program
