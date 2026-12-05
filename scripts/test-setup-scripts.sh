@@ -138,7 +138,7 @@ chmod +x "$bin/mktemp" "$bin/systemctl" "$bin/systemd-analyze" "$bin/gum" "$bin/
 
 # Fresh home with the stand-ins wired up. Sets $h (home) and $STUB_DIR.
 new_home() {
-  h="$(mktemp -d "$work/home.XXXXXX")"
+  h="$(mktemp -d "$work/${HOME_NAME:-home}.XXXXXX")"
   export STUB_DIR="$h/.stub"
   mkdir -p "$STUB_DIR" "$h/run/systemd" "$h/.local/bin" "$h/.config/systemd/user" "$h/.local/state/typesuggest" "$h/tmp"
   printf '%s\n' "$h/.config/systemd/user" >"$STUB_DIR/analyze_paths"
@@ -450,6 +450,50 @@ unit_case "unclosed quote" '[Service]\nExecStart=/opt/x/run "unterminated\n'
 unit_case "unknown specifier in the program" '[Service]\nExecStart=%%t/x/run\n'
 unit_case "indented key" '[Service]\n   ExecStop = %%h/.local/bin/typesuggest stop\n'
 unit_case "multi-line command of something else" '[Service]\nExecStart=/usr/bin/true \\\n  --flag \\\n  --other\n' removed
+
+# Command lines as systemd tokenizes them: quotes, escapes, prefixes, several commands.
+# @H@ stands for the test home; "$h/my bin/ts link" is a symlink to the program.
+unit_case2() { # name, file text with @H@, [removed]
+  new_home
+  install_recorded_program
+  mkdir -p "$h/my bin"
+  ln -s "$h/.local/bin/typesuggest" "$h/my bin/ts link"
+  printf '#!/bin/sh\necho other\n' >"$h/my bin/other tool"
+  chmod +x "$h/my bin/other tool"
+  # shellcheck disable=SC2059
+  printf "${2//@H@/$h}" >"$h/.config/systemd/user/tpl@.service"
+  run_uninstall
+  if [[ ${3:-kept} == removed ]]; then
+    check "$1: program removed" test ! -e "$h/.local/bin/typesuggest"
+  else
+    check "$1: program kept" program_kept
+    check "$1: record kept" record_kept
+  fi
+}
+unit_case2 "double-quoted program path with spaces" '[Service]\nExecStart="@H@/my bin/ts link" --x\n'
+unit_case2 "single-quoted program path with spaces" "[Service]\nExecStart='@H@/my bin/ts link' --x\n"
+unit_case2 "program path with \\s escapes" '[Service]\nExecStart=@H@/my\\sbin/ts\\slink\n'
+unit_case2 "program path with \\x20 escapes" '[Service]\nExecStart=@H@/my\\x20bin/ts\\x20link\n'
+unit_case2 "@ prefix with an argv0 override" '[Service]\nExecStart=@"@H@/my bin/ts link" argv0 --x\n'
+unit_case2 "stacked prefixes" '[Service]\nExecStart=-:!!"@H@/my bin/ts link"\n'
+unit_case2 "quoted piece joined to the rest of the word" '[Service]\nExecStart=@H@/"my bin"/ts" link"\n'
+unit_case2 "second command after a semicolon" '[Service]\nExecStart=/usr/bin/true ; "@H@/my bin/ts link"\n'
+unit_case2 "quoted argument naming the program" '[Service]\nExecStart=/usr/bin/true "--bin=@H@/.local/bin/typesuggest"\n'
+unit_case2 "escaped argument naming the program" '[Service]\nExecStart=/usr/bin/true @H@/.local/bin/typesugg\\x65st\n'
+unit_case2 "bad escape" '[Service]\nExecStart=/usr/bin/true "a\\qb"\n'
+unit_case2 "bad hex escape" '[Service]\nExecStart=/usr/bin/true \\x2\n'
+unit_case2 "unclosed quote in a program path with spaces" '[Service]\nExecStart="@H@/my bin/ts link\n'
+unit_case2 "bare name that may resolve through ExecSearchPath" '[Service]\nExecSearchPath=@H@/.local/bin\nExecStart=typesuggest\n'
+unit_case2 "quoted path of something else" '[Service]\nExecStart="@H@/my bin/other tool" --x\n' removed
+unit_case2 "escaped semicolon is an argument" '[Service]\nExecStart=/usr/bin/true \; "@H@/my bin/other tool"\n' removed
+HOME_NAME="home with space" unit_case "home with a space and %h" '[Service]\nExecStart=%%h/.local/bin/typesuggest\n'
+HOME_NAME="home with space" unit_case "home with a space, unrelated command" '[Service]\nExecStart=/usr/bin/true\n' removed
+new_home
+install_recorded_program
+custom_unit "$mine"
+sed -i 's|^DropInPaths=.*|DropInPaths=/nonexistent dir/with space/x.conf|' "$STUB_DIR/show.typesuggest.service"
+run_uninstall
+check "drop-in path list this cannot split: program kept" program_kept
 
 # Temporary names: nothing is derived from another temporary path, and nothing is followed
 new_home

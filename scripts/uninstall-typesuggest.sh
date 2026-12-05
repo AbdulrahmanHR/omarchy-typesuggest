@@ -331,7 +331,8 @@ wrapper_uncertain=true
 command_needs_program() {
   local path=$1 args=$2 where=$3 have base
   if [[ $path != /* ]]; then
-    if $wrapper_uncertain || grep -qiF -e "$target" <<<"$path $args"; then
+    # A bare name is looked up in the unit's ExecSearchPath or PATH, so one named like the program may be it
+    if $wrapper_uncertain || [[ $path == "${target##*/}" ]] || grep -qiF -e "$target" <<<"$path $args"; then
       unit_check_why="$where runs $path, which is not an absolute path"
       return 2
     fi
@@ -443,27 +444,189 @@ read_unit_lines() {
   return 0
 }
 
-# Succeeds if the quotes in $1 are closed (backslash escapes the next character)
-quotes_closed() {
-  local str=$1 i ch q=""
-  for ((i = 0; i < ${#str}; i++)); do
+# One tokenizer for Exec* values, following systemd.service(5) and systemd.syntax(7):
+# words are split on unquoted whitespace; '...' and "..." group (an unclosed quote is an
+# error); backslash escapes (\a \b \f \n \r \t \v \s \\ \" \' \xNN \NNN \uNNNN \UNNNNNNNN)
+# work inside and outside quotes; a standalone unquoted ";" word separates commands; the
+# prefix characters @ - : + ! (and !!) before a command's program are dropped; %h and %%
+# are expanded and any other specifier flags the word. Sets exec_words (commands are
+# separated by the word $'\001'), exec_unknown (1 for a word with an unknown specifier or
+# variable) and exec_at (1 if a command started with @). Returns 2 (with unit_check_why)
+# for what it cannot fully tokenize.
+exec_words=()
+exec_unknown=()
+tokenize_exec() {
+  local str=$1 i=0 n ch next word="" have=false literal=true unknown=0 q="" cmd_start=true hex oct esc
+  n=${#str}
+  exec_words=()
+  exec_unknown=()
+  flush_word() {
+    local w=$word
+    if $have; then
+      if $literal && [[ $w == ';' ]]; then
+        exec_words+=($'\001')
+        exec_unknown+=(0)
+        cmd_start=true
+      else
+        # specifiers: %h and %% only; $HOME is what the program would see
+        local out="" j ch2
+        for ((j = 0; j < ${#w}; j++)); do
+          ch2=${w:j:1}
+          if [[ $ch2 == % ]]; then
+            case ${w:j+1:1} in
+              h) out+=$HOME ;;
+              %) out+=% ;;
+              *) unknown=1; out+="%${w:j+1:1}" ;;
+            esac
+            ((j++))
+          else
+            out+=$ch2
+          fi
+        done
+        out="${out//\$\{HOME\}/$HOME}"
+        out="${out//\$HOME/$HOME}"
+        [[ $out == *\$* ]] && unknown=1
+        exec_words+=("$out")
+        exec_unknown+=("$unknown")
+        cmd_start=false
+      fi
+    fi
+    word=""
+    have=false
+    literal=true
+    unknown=0
+  }
+  while ((i < n)); do
+    if $cmd_start && ! $have; then
+      # leading whitespace and the prefix characters of a command
+      while ((i < n)) && [[ ${str:i:1} == [[:space:]] ]]; do ((i++)); done
+      while ((i < n)) && [[ ${str:i:1} == [-@:+!] ]]; do
+        [[ ${str:i:1} == @ ]] && exec_at=1
+        ((i++))
+      done
+      ((i < n)) || break
+      cmd_start=false
+    fi
     ch=${str:i:1}
     if [[ $ch == '\' ]]; then
+      next=${str:i+1:1}
+      literal=false
+      have=true
+      case $next in
+        '') unit_check_why="a command ends in a backslash"; return 2 ;;
+        a) word+=$'\a'; ((i += 2)) ;;
+        b) word+=$'\b'; ((i += 2)) ;;
+        f) word+=$'\f'; ((i += 2)) ;;
+        n) word+=$'\n'; ((i += 2)) ;;
+        r) word+=$'\r'; ((i += 2)) ;;
+        t) word+=$'\t'; ((i += 2)) ;;
+        v) word+=$'\v'; ((i += 2)) ;;
+        s) word+=' '; ((i += 2)) ;;
+        '\' | '"' | "'" | ';') word+=$next; ((i += 2)) ;;
+        x)
+          hex=${str:i+2:2}
+          [[ $hex =~ ^[0-9a-fA-F]{2}$ ]] || { unit_check_why="a command has a bad \\x escape"; return 2; }
+          printf -v esc "\\x$hex"
+          word+=$esc
+          ((i += 4))
+          ;;
+        [0-7])
+          oct=${str:i+1:3}
+          [[ $oct =~ ^[0-7]{3}$ ]] || { unit_check_why="a command has a bad octal escape"; return 2; }
+          printf -v esc "\\$oct"
+          word+=$esc
+          ((i += 4))
+          ;;
+        u)
+          hex=${str:i+2:4}
+          [[ $hex =~ ^[0-9a-fA-F]{4}$ ]] || { unit_check_why="a command has a bad \\u escape"; return 2; }
+          printf -v esc "\\u$hex"
+          word+=$esc
+          ((i += 6))
+          ;;
+        U)
+          hex=${str:i+2:8}
+          [[ $hex =~ ^[0-9a-fA-F]{8}$ ]] || { unit_check_why="a command has a bad \\U escape"; return 2; }
+          printf -v esc "\\U$hex"
+          word+=$esc
+          ((i += 10))
+          ;;
+        *) unit_check_why="a command has an escape this cannot read (\\$next)"; return 2 ;;
+      esac
+      continue
+    fi
+    if [[ -n $q ]]; then
+      if [[ $ch == "$q" ]]; then q=""; else word+=$ch; fi
       ((i++))
-    elif [[ -n $q ]]; then
-      [[ $ch == "$q" ]] && q=""
-    elif [[ $ch == '"' || $ch == "'" ]]; then
+      continue
+    fi
+    if [[ $ch == '"' || $ch == "'" ]]; then
       q=$ch
+      have=true
+      literal=false
+      ((i++))
+      continue
+    fi
+    if [[ $ch == [[:space:]] ]]; then
+      flush_word
+      ((i++))
+      continue
+    fi
+    word+=$ch
+    have=true
+    ((i++))
+  done
+  if [[ -n $q ]]; then
+    unit_check_why="a command has an unclosed quote"
+    return 2
+  fi
+  flush_word
+  return 0
+}
+
+# Checks one Exec* value (all its commands) for the program at $target. 0 = it needs it,
+# 1 = no, 2 = cannot tell. Every word is checked, not only the program: a reference to the
+# program in an argument counts (the tokenizer has already removed quotes and escapes).
+exec_value_needs_program() {
+  local key=$1 file=$2 val=$3 i path="" args="" first=true w status
+  exec_at=0
+  tokenize_exec "$val" || return 2
+  for i in "${!exec_words[@]}"; do
+    w=${exec_words[i]}
+    if [[ $w == $'\001' ]]; then
+      first=true
+      continue
+    fi
+    if $first; then
+      first=false
+      if ((exec_unknown[i])); then
+        unit_check_why="the $key in $file runs $w, which this cannot resolve"
+        return 2
+      fi
+      path=$w
+      args=""
+      # the rest of this command
+      local j
+      for ((j = i + 1; j < ${#exec_words[@]}; j++)); do
+        [[ ${exec_words[j]} == $'\001' ]] && break
+        if $wrapper_uncertain && ((exec_unknown[j])); then
+          unit_check_why="the $key in $file has an argument this cannot resolve (${exec_words[j]})"
+          return 2
+        fi
+        args+="${exec_words[j]} "
+      done
+      status=0
+      command_needs_program "$path" "$args" "the $key in $file" || status=$?
+      ((status == 1)) || return "$status"
     fi
   done
-  [[ -z $q ]]
+  return 1
 }
 
 # The Exec* lines of one unit file or drop-in. A command this cannot fully understand
-# (unclosed quote, a variable or unknown specifier in the program, a continuation that
-# does not end) is not assumed to be harmless.
+# is not assumed to be harmless.
 file_commands_need_program() {
-  local file=$1 line key val word rest status
+  local file=$1 line key val status
   [[ -f $file ]] || return 1
   read_unit_lines "$file" || return 2
   for line in "${unit_lines[@]}"; do
@@ -473,26 +636,9 @@ file_commands_need_program() {
     [[ $key == Exec* ]] || continue
     val=${line#*=}
     val=${val#"${val%%[![:space:]]*}"}
-    while [[ $val == [-@+!:]* ]]; do val=${val:1}; done # modifiers such as - or @
-    val="${val//%h/$HOME}"
-    val="${val//\$HOME/$HOME}"
     [[ -n $val ]] || continue
-    if ! quotes_closed "$val"; then
-      unit_check_why="the $key in $file has an unclosed quote"
-      return 2
-    fi
-    word="${val%%[[:space:]]*}"
-    word="${word//\"/}"
-    word="${word//\'/}"
-    rest=""
-    [[ $val == *[[:space:]]* ]] && rest="${val#*[[:space:]]}"
-    word="${word//%%/%}"
-    if [[ $word == *[%\$]* ]]; then
-      unit_check_why="the $key in $file runs $word, which this cannot resolve"
-      return 2
-    fi
     status=0
-    command_needs_program "$word" "$rest" "the $key in $file" || status=$?
+    exec_value_needs_program "$key" "$file" "$val" || status=$?
     ((status == 1)) || return "$status"
   done
   return 1
@@ -530,6 +676,14 @@ unit_program_check() {
     effective_commands_need_program "$out" || status=$?
     ((status == 1)) || return "$status"
     # The unit file and its drop-ins as files too, in case systemd reports them differently
+    # DropInPaths is one space-separated string; a path with a space in it cannot be split
+    # reliably, so any entry that is not a file makes the check incomplete
+    for file in $dropins; do
+      if [[ ! -f $file ]]; then
+        unit_check_why="cannot resolve the drop-in path list ($dropins)"
+        return 2
+      fi
+    done
     for file in $dropins "$frag" "$service_file" "$service_file".d/*.conf /etc/systemd/user/typesuggest.service.d/*.conf; do
       [[ -n $file && -f $file ]] || continue
       status=0
