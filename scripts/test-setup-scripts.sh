@@ -34,6 +34,17 @@ check() {
   if "$@"; then ok; else bad "$name" "${out:-}"; fi
 }
 
+# The uninstaller scans the system's unit directories. So that the tests do not depend on what
+# the machine has there, they run a copy of the scripts in which those few absolute roots are
+# moved under a scratch directory; everything else is the shipped code, byte for byte.
+sysroot="$work/sysroot"
+mkdir -p "$work/plugin/scripts" "$work/plugin/typesuggest" "$sysroot/etc/systemd/user" "$sysroot/usr/lib/systemd/user"
+for f in uninstall-typesuggest.sh typesuggest-unit-lib.sh; do
+  sed "s#/etc/systemd/user#$sysroot/etc/systemd/user#g; s#/usr/local/lib/systemd/user#$sysroot/usr/local/lib/systemd/user#g; s#/usr/lib/systemd/user#$sysroot/usr/lib/systemd/user#g; s#/run/systemd/user#$sysroot/run/systemd/user#g" "$root/scripts/$f" >"$work/plugin/scripts/$f"
+done
+cp "$root/typesuggest/typesuggest.service" "$work/plugin/typesuggest/"
+uninstaller="$work/plugin/scripts/uninstall-typesuggest.sh"
+
 # Stand-ins first on PATH
 bin="$work/stubs"
 mkdir -p "$bin"
@@ -49,6 +60,11 @@ case $2 in
   list-units)
     [[ -e $STUB_DIR/fail_list ]] && exit 1
     cat "$STUB_DIR/list_units" 2>/dev/null
+    exit 0
+    ;;
+  show-environment)
+    [[ -e $STUB_DIR/fail_env ]] && exit 1
+    cat "$STUB_DIR/environment" 2>/dev/null
     exit 0
     ;;
   list-unit-files)
@@ -163,7 +179,7 @@ custom_unit() {
 }
 
 run_uninstall() {
-  out="$(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME "${uenv[@]}" TMPDIR="$h/tmp" HOME="$h" XDG_RUNTIME_DIR="$h/run" XDG_CONFIG_DIRS="$h/xdgc" XDG_DATA_DIRS="$h/xdgd" PATH="$bin:$PATH" STUB_DIR="$STUB_DIR" bash "$root/scripts/uninstall-typesuggest.sh" </dev/null 2>&1)"
+  out="$(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME "${uenv[@]}" TMPDIR="$h/tmp" HOME="$h" XDG_RUNTIME_DIR="$h/run" XDG_CONFIG_DIRS="$h/xdgc" XDG_DATA_DIRS="$h/xdgd" PATH="$bin:$PATH" STUB_DIR="$STUB_DIR" bash "$uninstaller" ${uargs[@]+"${uargs[@]}"} </dev/null 2>&1)"
   status=$?
 }
 run_install() {
@@ -176,6 +192,7 @@ exec_line() { # path argv...
 }
 
 uenv=(A_UNUSED=1)
+uargs=()
 program_kept() { [[ -f $h/.local/bin/typesuggest ]]; }
 record_kept() { grep -q '^binary ' "$h/.local/state/typesuggest/owned-files" 2>/dev/null; }
 
@@ -447,7 +464,7 @@ unit_case "CRLF line endings" '[Service]\r\nExecStart=%%h/.local/bin/typesuggest
 unit_case "CRLF with a continuation" '[Service]\r\nExecStart=\\\r\n%%h/.local/bin/typesuggest\r\n'
 unit_case "legacy .include directive" '.include /opt/x/other.service\n[Service]\nExecStart=/opt/x/run\n'
 unit_case "unclosed quote" '[Service]\nExecStart=/opt/x/run "unterminated\n'
-unit_case "unknown specifier in the program" '[Service]\nExecStart=%%t/x/run\n'
+unit_case "unknown specifier in the program" '[Service]\nExecStart=/opt/x/%%z/run\n'
 unit_case "indented key" '[Service]\n   ExecStop = %%h/.local/bin/typesuggest stop\n'
 unit_case "multi-line command of something else" '[Service]\nExecStart=/usr/bin/true \\\n  --flag \\\n  --other\n' removed
 
@@ -494,6 +511,150 @@ custom_unit "$mine"
 sed -i 's|^DropInPaths=.*|DropInPaths=/nonexistent dir/with space/x.conf|' "$STUB_DIR/show.typesuggest.service"
 run_uninstall
 check "drop-in path list this cannot split: program kept" program_kept
+
+# What systemd would expand before running a command: specifiers, $VARIABLES, environment files
+unit_case3() { # name, unit file name, text with @H@ (printf), [removed]; ENVTXT = contents of @H@/env
+  new_home
+  install_recorded_program
+  if [[ -n ${ENVTXT:-} ]]; then printf '%s\n' "$ENVTXT" | sed "s#@H@#$h#g" >"$h/env"; fi
+  # shellcheck disable=SC2059
+  printf "${3//@H@/$h}" >"$h/.config/systemd/user/$2"
+  run_uninstall
+  if [[ ${4:-kept} == removed ]]; then
+    check "$1: program removed" test ! -e "$h/.local/bin/typesuggest"
+  else
+    check "$1: program kept" program_kept
+    check "$1: record kept" record_kept
+  fi
+}
+unit_case3 "argument that expands to the program through %S/.." wrap.service '[Service]\nExecStart=/opt/wrap %%S/../bin/typesuggest\n'
+unit_case3 "argument %h/.local/bin/typesuggest" wrap.service '[Service]\nExecStart=/opt/wrap %%h/.local/bin/typesuggest\n'
+unit_case3 "argument \$TOOL from Environment=" wrap.service '[Service]\nEnvironment=TOOL=@H@/.local/bin/typesuggest\nExecStart=/opt/wrap $TOOL\n'
+unit_case3 "argument \${TOOL} from Environment= in a drop-in-less unit with quotes" wrap.service '[Service]\nEnvironment="TOOL=@H@/.local/bin/typesuggest" OTHER=x\nExecStart=/opt/wrap --bin ${TOOL}\n'
+ENVTXT='# comment
+TOOL=@H@/.local/bin/typesuggest' unit_case3 "argument \$TOOL from EnvironmentFile=" wrap.service '[Service]\nEnvironmentFile=@H@/env\nExecStart=/opt/wrap $TOOL\n'
+ENVTXT="TOOL='@H@/.local/bin/typesuggest'" unit_case3 "quoted value in an EnvironmentFile" wrap.service '[Service]\nEnvironmentFile=-@H@/env\nExecStart=/opt/wrap $TOOL\n'
+unit_case3 "variable set by nothing visible" wrap.service '[Service]\nExecStart=/opt/wrap $NOWHERE\n'
+unit_case3 "missing EnvironmentFile" wrap.service '[Service]\nEnvironmentFile=@H@/missing\nExecStart=/opt/wrap --x\n'
+unit_case3 "missing optional EnvironmentFile and a variable from it" wrap.service '[Service]\nEnvironmentFile=-@H@/missing\nExecStart=/opt/wrap $TOOL\n'
+ENVTXT='A=b \' unit_case3 "EnvironmentFile line continuation" wrap.service '[Service]\nEnvironmentFile=@H@/env\nExecStart=/opt/wrap $A\n'
+unit_case3 "unloaded template with %i in an argument" wrap@.service '[Service]\nExecStart=/usr/bin/true --x=%%i\n'
+unit_case3 "unloaded template with %f in an argument" wrap@.service '[Service]\nExecStart=/usr/bin/true %%f\n'
+unit_case3 "unknown specifier in an argument" wrap.service '[Service]\nExecStart=/usr/bin/true %%z\n'
+# Things that resolve and are not the program
+unit_case3 "resolvable specifiers and runtime variables" wrap.service '[Service]\nExecStart=/usr/bin/true %%n %%N %%p %%i %%t %%u %%h/x\nExecReload=/bin/kill -HUP $MAINPID\nExecStop=/bin/echo ${EXIT_STATUS} $HOME\n' removed
+ENVTXT='TOOL=/opt/other/tool' unit_case3 "variables from an EnvironmentFile that are not the program" wrap.service '[Service]\nEnvironmentFile=@H@/env\nExecStart=/opt/wrap $TOOL\n' removed
+
+# Loaded units: systemd's own expanded commands, with their environment
+new_home
+install_recorded_program
+echo "tpl@x.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=tpl@x.service\nExecStart=%s\n' "$(exec_line /opt/wrap /opt/wrap "$h/.local/bin/typesuggest")" >"$STUB_DIR/show.tpl@x.service"
+run_uninstall
+check "loaded template instance, program in its expanded argv: program kept" program_kept
+new_home
+install_recorded_program
+echo "tpl@x.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=tpl@x.service\nExecStart=%s\n' "$(exec_line /opt/wrap /opt/wrap --x=x)" >"$STUB_DIR/show.tpl@x.service"
+run_uninstall
+check "loaded template instance, nothing to do with the program: program removed" test ! -e "$h/.local/bin/typesuggest"
+new_home
+install_recorded_program
+echo "w.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=w.service\nEnvironment=TOOL=%s\nExecStart=%s\n' "$h/.local/bin/typesuggest" "$(exec_line /opt/wrap /opt/wrap '$TOOL')" >"$STUB_DIR/show.w.service"
+run_uninstall
+check "loaded unit, \$TOOL from its Environment: program kept" program_kept
+new_home
+install_recorded_program
+printf 'TOOL=%s\n' "$h/.local/bin/typesuggest" >"$h/env"
+echo "w.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=w.service\nEnvironmentFiles=%s (ignore_errors=no)\nExecStart=%s\n' "$h/env" "$(exec_line /opt/wrap /opt/wrap '${TOOL}')" >"$STUB_DIR/show.w.service"
+run_uninstall
+check "loaded unit, \$TOOL from its EnvironmentFiles: program kept" program_kept
+new_home
+install_recorded_program
+echo "w.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=w.service\nEnvironmentFiles=%s (ignore_errors=no)\nExecStart=%s\n' "$h/missing" "$(exec_line /opt/wrap /opt/wrap --x)" >"$STUB_DIR/show.w.service"
+run_uninstall
+check "loaded unit, missing EnvironmentFile: program kept" program_kept
+new_home
+install_recorded_program
+echo "w.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=w.service\nExecStart=%s\n' "$(exec_line /opt/wrap /opt/wrap '$UNSET_VAR')" >"$STUB_DIR/show.w.service"
+run_uninstall
+check "loaded unit, variable set by nothing visible: program kept" program_kept
+new_home
+install_recorded_program
+echo "w.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=w.service\nExecStart=%s\n' "$(exec_line /opt/wrap /opt/wrap '$FROM_MANAGER')" >"$STUB_DIR/show.w.service"
+echo "FROM_MANAGER=/opt/other" >"$STUB_DIR/environment"
+run_uninstall
+check "variable from the manager's environment: program removed" test ! -e "$h/.local/bin/typesuggest"
+new_home
+install_recorded_program
+echo "w.service loaded active running" >"$STUB_DIR/list_units"
+printf 'Id=w.service\nExecStart=%s\n' "$(exec_line /opt/wrap /opt/wrap '$FROM_MANAGER')" >"$STUB_DIR/show.w.service"
+printf 'FROM_MANAGER=%s\n' "$h/.local/bin/typesuggest" >"$STUB_DIR/environment"
+run_uninstall
+check "variable from the manager's environment naming the program: program kept" program_kept
+new_home
+install_recorded_program
+touch "$STUB_DIR/fail_env"
+run_uninstall
+check "show-environment failing: program kept" program_kept
+
+# --remove-program-anyway
+new_home
+install_recorded_program
+printf '[Service]\nExecStart=/usr/bin/true --x=%%i\n' >"$h/.config/systemd/user/wrap@.service"
+run_uninstall
+check "unresolvable template without the option: program kept" program_kept
+check "unresolvable template: the unit and the option are named" bash -c "grep -q 'wrap@.service' <<<\"\$1\" && grep -q -- '--remove-program-anyway' <<<\"\$1\"" _ "$out"
+check "unresolvable template: not a clean exit" test "$status" -ne 0
+uargs=(--remove-program-anyway)
+run_uninstall
+check "unresolvable template with --remove-program-anyway: program removed" test ! -e "$h/.local/bin/typesuggest"
+check "unresolvable template with --remove-program-anyway: record dropped" test ! -e "$h/.local/state/typesuggest/owned-files"
+# the override never removes a program the main unit references
+new_home
+install_recorded_program
+printf '[Service]\nExecStart=/usr/bin/true --x=%%i\n' >"$h/.config/systemd/user/wrap@.service"
+custom_unit "$(exec_line "$h/.local/bin/typesuggest" "$h/.local/bin/typesuggest")"
+run_uninstall
+check "main unit uses the program, with the option: program kept" program_kept
+new_home
+install_recorded_program
+printf '[Service]\nExecStart=%%h/.local/bin/typesuggest\n' >"$h/.config/systemd/user/direct.service"
+printf '[Service]\nExecStart=/usr/bin/true --x=%%i\n' >"$h/.config/systemd/user/wrap@.service"
+run_uninstall
+check "another unit runs the program directly, with the option: program kept" program_kept
+# only the recorded file
+new_home
+install_recorded_program
+printf 'changed\n' >>"$h/.local/bin/typesuggest"
+printf '[Service]\nExecStart=/usr/bin/true --x=%%i\n' >"$h/.config/systemd/user/wrap@.service"
+run_uninstall
+check "option with a program that is not the recorded file: program kept" program_kept
+# a failed tool is not overridable
+new_home
+install_recorded_program
+touch "$STUB_DIR/fail_analyze"
+run_uninstall
+check "systemd-analyze failing, with the option: program kept" program_kept
+uargs=()
+# the option is a flag, never an environment variable; unknown options are refused
+new_home
+install_recorded_program
+printf '[Service]\nExecStart=/usr/bin/true --x=%%i\n' >"$h/.config/systemd/user/wrap@.service"
+uenv=(TYPESUGGEST_REMOVE_PROGRAM_ANYWAY=1 REMOVE_PROGRAM_ANYWAY=1)
+run_uninstall
+check "environment variables do not override: program kept" program_kept
+uenv=(A_UNUSED=1)
+uargs=(--bogus)
+run_uninstall
+check "unknown option: refused" test "$status" -eq 2
+check "unknown option: nothing removed" program_kept
+uargs=()
 
 # Temporary names: nothing is derived from another temporary path, and nothing is followed
 new_home

@@ -194,7 +194,18 @@ drop-in) is left untouched and keeps the program it runs. A program you
 installed yourself, even at `~/.local/bin/typesuggest`, is kept, and the script
 prints the `rm` line for it. It also undoes the app settings from step 4, and
 asks before turning Fcitx5 back on and before deleting your settings and learned
-phrases. By hand:
+phrases.
+
+Before it deletes the program it also checks the other systemd user units,
+including loaded, transient and generated ones and unit files in every load path,
+expanding specifiers and `$VARIABLES` first. If it cannot be sure that none of
+them uses the program (for example an unloaded template with `%i` in an
+argument), it keeps the program, lists those units and prints the `rm` line. Once
+you have looked at the listed units, run
+`scripts/uninstall-typesuggest.sh --remove-program-anyway`: it asks for
+confirmation and then deletes the program, still only if it is the file setup
+recorded and never while `typesuggest.service` or a unit known to run it needs
+it. There is no environment variable for this. By hand:
 
 ```bash
 systemctl --user disable --now typesuggest

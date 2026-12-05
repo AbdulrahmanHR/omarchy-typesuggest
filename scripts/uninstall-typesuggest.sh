@@ -13,6 +13,12 @@
 #
 # The program in ~/.local/bin is deleted only if setup recorded it and it is still
 # exactly that file, and not while a typesuggest.service that is still there runs it.
+# Other units' commands are checked too (systemd's specifiers and $VARIABLES are expanded
+# first). If some of them cannot be resolved, e.g. an unloaded template with %i in an
+# argument, the program is kept and those units are listed; after you have checked them,
+#   uninstall-typesuggest.sh --remove-program-anyway
+# asks for confirmation and then removes it (still only if it is the recorded file, and
+# never while typesuggest.service or a unit that is known to run it needs it).
 
 set -uo pipefail
 
@@ -245,6 +251,21 @@ update_owned_records() {
   fi
 }
 
+remove_anyway=false
+for arg in "$@"; do
+  case $arg in
+    --remove-program-anyway) remove_anyway=true ;;
+    -h | --help)
+      sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf 'Unknown option: %s (see --help)\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 scan_tmp="" # private directory for the unit scan, removed on exit
 acquire_lock
 trap '[[ -z $scan_tmp ]] || rm -rf -- "$scan_tmp"' EXIT
@@ -367,16 +388,20 @@ command_needs_program() {
   return 1
 }
 
-# The Exec* properties systemd reports (effective: drop-ins and overrides included)
-# in $1, the full `systemctl show` output. Every command property is parsed.
+# The Exec* properties systemd reports for ONE unit (effective: drop-ins and overrides
+# included) in $1, its `systemctl show` block, with the unit's environment. Every command
+# property is parsed; $VARIABLES in arguments are expanded from that environment.
 effective_commands_need_program() {
-  local line key val path argv args status i paths argvs
+  local block=$1 line key val path argv args status i paths argvs
+  unit_name="$(sed -n 's/^Id=//p' <<<"$block" | head -n1)"
+  soft_flag=true
+  collect_env_from_show "$block" || return 2
   while IFS= read -r line; do
     key=${line%%=*}
     val=${line#*=}
     [[ $key == Exec* && $key != ExecMain* && -n $val ]] || continue
     if ! grep -q 'path=' <<<"$val"; then
-      unit_check_why="systemd reports $key in a form this cannot read"
+      unit_check_why="systemd reports $key of ${unit_name:-the unit} in a form this cannot read"
       return 2
     fi
     # Each entry has one "path=..." and one "argv[]=..." (an argument may hold braces, so
@@ -392,11 +417,16 @@ effective_commands_need_program() {
       argv=${argvs[i]:-}
       args="${argv#* }"
       [[ $args == "$argv" ]] && args=""
+      expand_vars "$args"
+      if [[ -n $xw_why ]]; then
+        unit_check_why="the $key of ${unit_name:-the unit}: an argument uses$xw_why, set by nothing this can see"
+        return 2
+      fi
       status=0
-      command_needs_program "$path" "$args" "$key" || status=$?
+      command_needs_program "$path" "$xw_text" "the $key of ${unit_name:-the unit}" || status=$?
       ((status == 1)) || return "$status"
     done
-  done <<<"$1"
+  done <<<"$block"
   return 1
 }
 
@@ -449,14 +479,12 @@ read_unit_lines() {
 # error); backslash escapes (\a \b \f \n \r \t \v \s \\ \" \' \xNN \NNN \uNNNN \UNNNNNNNN)
 # work inside and outside quotes; a standalone unquoted ";" word separates commands; the
 # prefix characters @ - : + ! (and !!) before a command's program are dropped; %h and %%
-# are expanded and any other specifier flags the word. Sets exec_words (commands are
-# separated by the word $'\001'), exec_unknown (1 for a word with an unknown specifier or
-# variable) and exec_at (1 if a command started with @). Returns 2 (with unit_check_why)
-# for what it cannot fully tokenize.
+# are left for expand_word_full. Sets exec_words (commands are separated by the word
+# $'\001'). Returns 2 (with unit_check_why) for what it cannot fully tokenize.
 exec_words=()
 exec_unknown=()
 tokenize_exec() {
-  local str=$1 i=0 n ch next word="" have=false literal=true unknown=0 q="" cmd_start=true hex oct esc
+  local str=$1 i=0 n ch next word="" have=false literal=true q="" cmd_start=true hex oct esc
   n=${#str}
   exec_words=()
   exec_unknown=()
@@ -468,40 +496,20 @@ tokenize_exec() {
         exec_unknown+=(0)
         cmd_start=true
       else
-        # specifiers: %h and %% only; $HOME is what the program would see
-        local out="" j ch2
-        for ((j = 0; j < ${#w}; j++)); do
-          ch2=${w:j:1}
-          if [[ $ch2 == % ]]; then
-            case ${w:j+1:1} in
-              h) out+=$HOME ;;
-              %) out+=% ;;
-              *) unknown=1; out+="%${w:j+1:1}" ;;
-            esac
-            ((j++))
-          else
-            out+=$ch2
-          fi
-        done
-        out="${out//\$\{HOME\}/$HOME}"
-        out="${out//\$HOME/$HOME}"
-        [[ $out == *\$* ]] && unknown=1
-        exec_words+=("$out")
-        exec_unknown+=("$unknown")
+        exec_words+=("$w") # specifiers and variables are expanded by the caller
+        exec_unknown+=(0)
         cmd_start=false
       fi
     fi
     word=""
     have=false
     literal=true
-    unknown=0
   }
   while ((i < n)); do
     if $cmd_start && ! $have; then
       # leading whitespace and the prefix characters of a command
       while ((i < n)) && [[ ${str:i:1} == [[:space:]] ]]; do ((i++)); done
       while ((i < n)) && [[ ${str:i:1} == [-@:+!] ]]; do
-        [[ ${str:i:1} == @ ]] && exec_at=1
         ((i++))
       done
       ((i < n)) || break
@@ -584,12 +592,298 @@ tokenize_exec() {
   return 0
 }
 
+# ---- What systemd would expand before running a command -------------------------------
+# Specifiers (systemd.unit(5)) and $VARIABLES are resolved from what can be known: the user
+# manager's environment, the unit's Environment= / EnvironmentFile= (and its drop-ins) and
+# the unit's own name. What cannot be resolved (%i of an unloaded template, a variable set
+# by nothing visible, a missing or unreadable EnvironmentFile) makes the check incomplete.
+declare -A mgr_env=()
+declare -A unit_env=()
+unit_name=""
+xw_text=""
+xw_why=""
+soft_flag=true # the last "cannot tell" came from a unit's content (not a failed tool)
+soft_findings=()
+spec_u="" spec_U="" spec_g="" spec_G="" spec_t="" spec_S="" spec_C="" spec_L="" spec_E=""
+
+# Loads the manager's environment and the values of the user specifiers, once
+load_expansion_context() {
+  local out line
+  spec_u="$(id -un)" && spec_U="$(id -u)" && spec_g="$(id -gn)" && spec_G="$(id -g)" || {
+    unit_check_why="cannot determine the user and group for specifiers"
+    soft_flag=false
+    return 2
+  }
+  spec_t="${XDG_RUNTIME_DIR:-/run/user/$spec_U}"
+  spec_S="${XDG_STATE_HOME:-$HOME/.local/state}"
+  spec_C="${XDG_CACHE_HOME:-$HOME/.cache}"
+  spec_L="$spec_S/log"
+  spec_E="$config_home"
+  out="$(systemctl --user show-environment)" || {
+    unit_check_why="systemctl show-environment failed"
+    soft_flag=false
+    return 2
+  }
+  mgr_env=()
+  while IFS= read -r line; do
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    mgr_env[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+  done <<<"$out"
+  return 0
+}
+
+# Name unescaping used by %P %J %f: "-" is "/", "\xNN" is a character
+unescape_unit_name() {
+  local n=${1//-/\/} out="" i ch hex esc
+  for ((i = 0; i < ${#n}; i++)); do
+    ch=${n:i:1}
+    if [[ $ch == '\' && ${n:i+1:1} == x && ${n:i+2:2} =~ ^[0-9a-fA-F]{2}$ ]]; then
+      hex=${n:i+2:2}
+      printf -v esc "\\x$hex"
+      out+=$esc
+      ((i += 3))
+    else
+      out+=$ch
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# Expands the specifiers of one word into xw_text; xw_why names any that cannot be resolved
+expand_specifiers() {
+  local w=$1 out="" j ch spec name=$unit_name base prefix last tmpl=false
+  xw_why=""
+  [[ $name == *@.* ]] && tmpl=true
+  base=${name%.*}
+  prefix=${base%%@*}
+  last=${prefix##*-}
+  for ((j = 0; j < ${#w}; j++)); do
+    ch=${w:j:1}
+    if [[ $ch != % ]]; then
+      out+=$ch
+      continue
+    fi
+    spec=${w:j+1:1}
+    ((j++))
+    case $spec in
+      %) out+=% ;;
+      h) out+=$HOME ;;
+      u) out+=$spec_u ;;
+      U) out+=$spec_U ;;
+      g) out+=$spec_g ;;
+      G) out+=$spec_G ;;
+      t) out+=$spec_t ;;
+      S) out+=$spec_S ;;
+      C) out+=$spec_C ;;
+      L) out+=$spec_L ;;
+      E) out+=$spec_E ;;
+      T) out+=/tmp ;;
+      V) out+=/var/tmp ;;
+      a | A | b | B | H | l | m | M | o | q | v | w | W) out+=_ ;; # host, boot and OS identity: never a path to the program
+      p) out+=$prefix ;;
+      P) out+="$(unescape_unit_name "$prefix")" ;;
+      j) out+=$last ;;
+      J) out+="$(unescape_unit_name "$last")" ;;
+      n | N | i | I | f)
+        if $tmpl; then
+          xw_why+=" %$spec"
+          out+="%$spec"
+        else
+          case $spec in
+            n) out+=$name ;;
+            N) out+=$base ;;
+            i | I) ;;
+            f) out+="/$(unescape_unit_name "$prefix")" ;;
+          esac
+        fi
+        ;;
+      *)
+        xw_why+=" %$spec"
+        out+="%$spec"
+        ;;
+    esac
+  done
+  xw_text=$out
+}
+
+# Expands $VAR and ${VAR} in $1 into xw_text (xw_why gets the unresolved names)
+expand_vars() {
+  local rest=$1 res="" var whole alt
+  xw_why=""
+  while [[ $rest =~ \$\{?([A-Za-z_][A-Za-z0-9_]*)\}? ]]; do
+    whole=${BASH_REMATCH[0]}
+    var=${BASH_REMATCH[1]}
+    res+=${rest%%"$whole"*}
+    rest=${rest#*"$whole"}
+    case $var in
+      MAINPID | MANAGERPID | INVOCATION_ID | SERVICE_RESULT | EXIT_CODE | EXIT_STATUS | JOURNAL_STREAM | LISTEN_PID | LISTEN_FDS | LISTEN_FDNAMES | NOTIFY_SOCKET | WATCHDOG_PID | WATCHDOG_USEC | RUNTIME_DIRECTORY | STATE_DIRECTORY | CACHE_DIRECTORY | LOGS_DIRECTORY | CONFIGURATION_DIRECTORY | CREDENTIALS_DIRECTORY | MEMORY_PRESSURE_WATCH | MEMORY_PRESSURE_WRITE | PIDFILE | MONITOR_*) res+=_ ;;
+      HOME) res+=$HOME ;;
+      USER | LOGNAME) res+=$spec_u ;;
+      XDG_RUNTIME_DIR) res+=$spec_t ;;
+      *)
+        if [[ -v unit_env[$var] ]]; then
+          alt=${unit_env[$var]}
+          res+=${alt//$'\n'/ }
+        elif [[ -v mgr_env[$var] ]]; then
+          res+=${mgr_env[$var]}
+        else
+          xw_why+=" \$$var"
+        fi
+        ;;
+    esac
+  done
+  xw_text=$res$rest
+}
+
+expand_word_full() {
+  local why
+  expand_specifiers "$1"
+  why=$xw_why
+  expand_vars "$xw_text"
+  xw_why="$why$xw_why"
+}
+
+# Adds the assignments of one Environment= value (words KEY=VALUE, specifiers expanded)
+env_add_assignments() {
+  local val=$1 w
+  if [[ -z $val ]]; then
+    unit_env=()
+    return 0
+  fi
+  tokenize_exec "$val" || return 2
+  for w in "${exec_words[@]}"; do
+    expand_specifiers "$w"
+    [[ -z $xw_why ]] || continue # an assignment this cannot expand sets nothing visible
+    if [[ $xw_text =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      unit_env[${BASH_REMATCH[1]}]="${unit_env[${BASH_REMATCH[1]}]:+${unit_env[${BASH_REMATCH[1]}]}$'\n'}${BASH_REMATCH[2]}"
+    fi
+  done
+  return 0
+}
+
+# Reads one EnvironmentFile (bounded: at most 1 MiB; # and ; comments; KEY=VALUE with
+# optional quotes). $1 = path, $2 = true if a missing file is fine (the "-" prefix).
+env_file_add() {
+  local path=$1 optional=$2 line key v size
+  if [[ $path == *[\*\?\[]* ]]; then
+    unit_check_why="EnvironmentFile $path is a glob this cannot expand"
+    return 2
+  fi
+  if [[ ! -e $path ]]; then
+    $optional && return 0
+    unit_check_why="EnvironmentFile $path is missing"
+    return 2
+  fi
+  size="$(stat -c %s -- "$path")" || {
+    unit_check_why="cannot examine EnvironmentFile $path"
+    return 2
+  }
+  if [[ ! -f $path || ! -r $path ]] || ((size > 1048576)); then
+    unit_check_why="EnvironmentFile $path is not a readable file of at most 1 MiB"
+    return 2
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    [[ -z $line || $line == [\#\;]* ]] && continue
+    if [[ $line == *\\ ]]; then
+      unit_check_why="EnvironmentFile $path has a line continuation this cannot follow"
+      return 2
+    fi
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]}
+    v=${BASH_REMATCH[2]}
+    v=${v#"${v%%[![:space:]]*}"}
+    case $v in
+      \"*)
+        [[ $v == \"*\" && ${#v} -ge 2 ]] || { unit_check_why="EnvironmentFile $path has an unterminated quote"; return 2; }
+        v=${v:1:${#v}-2}
+        ;;
+      \'*)
+        [[ $v == \'*\' && ${#v} -ge 2 ]] || { unit_check_why="EnvironmentFile $path has an unterminated quote"; return 2; }
+        v=${v:1:${#v}-2}
+        ;;
+      *) v=${v%"${v##*[![:space:]]}"} ;;
+    esac
+    unit_env[$key]="${unit_env[$key]:+${unit_env[$key]}$'\n'}$v"
+  done <"$path" || {
+    unit_check_why="cannot read EnvironmentFile $path"
+    return 2
+  }
+  return 0
+}
+
+# Handles an EnvironmentFile= value: "[-]path"
+env_file_value() {
+  local val=$1 optional=false
+  [[ -n $val ]] || return 0
+  if [[ $val == -* ]]; then
+    optional=true
+    val=${val:1}
+  fi
+  tokenize_exec "$val" || return 2
+  ((${#exec_words[@]} == 1)) || {
+    unit_check_why="EnvironmentFile= has an unexpected form ($val)"
+    return 2
+  }
+  expand_specifiers "${exec_words[0]}"
+  if [[ -n $xw_why ]]; then
+    unit_check_why="EnvironmentFile $val uses$xw_why, which this cannot resolve"
+    return 2
+  fi
+  env_file_add "$xw_text" "$optional"
+}
+
+# The Environment= and EnvironmentFile= of unit files (the unit and its drop-ins, in order)
+collect_env_from_files() {
+  local f line key val
+  unit_env=()
+  for f in "$@"; do
+    read_unit_lines "$f" || return 2
+    for line in "${unit_lines[@]}"; do
+      [[ $line == *=* ]] || continue
+      key=${line%%=*}
+      key=${key%"${key##*[![:space:]]}"}
+      val=${line#*=}
+      val=${val#"${val%%[![:space:]]*}"}
+      case $key in
+        Environment) env_add_assignments "$val" || return 2 ;;
+        EnvironmentFile) env_file_value "$val" || return 2 ;;
+      esac
+    done
+  done
+  return 0
+}
+
+# Environment of a unit as `systemctl show` reports it (Environment=, EnvironmentFiles=)
+collect_env_from_show() {
+  local out=$1 line key val entry path ign
+  unit_env=()
+  while IFS= read -r line; do
+    key=${line%%=*}
+    val=${line#*=}
+    case $key in
+      Environment) [[ -z $val ]] || env_add_assignments "$val" || return 2 ;;
+      EnvironmentFiles)
+        [[ -n $val ]] || continue
+        while IFS= read -r entry; do
+          [[ -n $entry ]] || continue
+          path=${entry%% (ignore_errors=*}
+          ign=false
+          [[ $entry == *"(ignore_errors=yes)"* ]] && ign=true
+          env_file_add "$path" "$ign" || return 2
+        done < <(grep -o '[^()]* (ignore_errors=[a-z]*)' <<<"$val" | sed 's/^ *//')
+        ;;
+    esac
+  done <<<"$out"
+  return 0
+}
+
 # Checks one Exec* value (all its commands) for the program at $target. 0 = it needs it,
-# 1 = no, 2 = cannot tell. Every word is checked, not only the program: a reference to the
-# program in an argument counts (the tokenizer has already removed quotes and escapes).
+# 1 = no, 2 = cannot tell. Every word is expanded as systemd would and checked, not only
+# the program: a reference to the program in an argument counts.
 exec_value_needs_program() {
-  local key=$1 file=$2 val=$3 i path="" args="" first=true w status
-  exec_at=0
+  local key=$1 file=$2 val=$3 i j path args w status first=true norm
   tokenize_exec "$val" || return 2
   for i in "${!exec_words[@]}"; do
     w=${exec_words[i]}
@@ -597,39 +891,59 @@ exec_value_needs_program() {
       first=true
       continue
     fi
-    if $first; then
-      first=false
-      if ((exec_unknown[i])); then
-        unit_check_why="the $key in $file runs $w, which this cannot resolve"
+    $first || continue
+    first=false
+    expand_word_full "$w"
+    if [[ -n $xw_why || $xw_text == *\$* ]]; then
+      unit_check_why="the $key in $file runs $w, which this cannot resolve (${xw_why:-a variable})"
+      return 2
+    fi
+    path=$xw_text
+    args=""
+    for ((j = i + 1; j < ${#exec_words[@]}; j++)); do
+      [[ ${exec_words[j]} == $'\001' ]] && break
+      expand_word_full "${exec_words[j]}"
+      if [[ -n $xw_why ]]; then
+        unit_check_why="the $key in $file: argument ${exec_words[j]} uses$xw_why, which this cannot resolve"
         return 2
       fi
-      path=$w
-      args=""
-      # the rest of this command
-      local j
-      for ((j = i + 1; j < ${#exec_words[@]}; j++)); do
-        [[ ${exec_words[j]} == $'\001' ]] && break
-        if $wrapper_uncertain && ((exec_unknown[j])); then
-          unit_check_why="the $key in $file has an argument this cannot resolve (${exec_words[j]})"
-          return 2
-        fi
-        args+="${exec_words[j]} "
-      done
-      status=0
-      command_needs_program "$path" "$args" "the $key in $file" || status=$?
-      ((status == 1)) || return "$status"
-    fi
+      args+="$xw_text "
+      if [[ $xw_text == /* ]]; then
+        norm="$(readlink -m -- "$xw_text")" && args+="$norm "
+      fi
+    done
+    status=0
+    command_needs_program "$path" "$args" "the $key in $file" || status=$?
+    ((status == 1)) || return "$status"
   done
   return 1
 }
 
-# The Exec* lines of one unit file or drop-in. A command this cannot fully understand
-# is not assumed to be harmless.
+# The Exec* lines of one unit file or drop-in, with the environment of its unit. A
+# command this cannot fully understand is not assumed to be harmless.
 file_commands_need_program() {
-  local file=$1 line key val status
+  local file=$1 line key val status dir base main dropdir src lines=() sources=()
   [[ -f $file ]] || return 1
+  soft_flag=true
   read_unit_lines "$file" || return 2
-  for line in "${unit_lines[@]}"; do
+  lines=("${unit_lines[@]}")
+  dir=${file%/*}
+  base=${file##*/}
+  if [[ $dir == *.d ]]; then
+    unit_name=${dir##*/}
+    unit_name=${unit_name%.d}
+    main="${dir%/*}/$unit_name"
+    dropdir=$dir
+  else
+    unit_name=$base
+    main=$file
+    dropdir="$file.d"
+  fi
+  [[ -f $main ]] && sources+=("$main")
+  for src in "$dropdir"/*.conf; do [[ -f $src ]] && sources+=("$src"); done
+  [[ $file == "$main" || $dir == "$dropdir" ]] || sources+=("$file")
+  collect_env_from_files "${sources[@]}" || return 2
+  for line in "${lines[@]}"; do
     [[ $line == *=* ]] || continue
     key=${line%%=*}
     key=${key%"${key##*[![:space:]]}"}
@@ -651,6 +965,9 @@ unit_program_check() {
   local out line key val load="" frag="" dropins="" have_file=false file status dir
   unit_check_why=""
   wrapper_uncertain=true
+  soft_findings=()
+  soft_flag=false
+  load_expansion_context || return 2
   target_resolved="$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")"
   [[ -e $service_file || -L $service_file ]] && have_file=true
   out="$(systemctl --user show -- typesuggest.service 2>/dev/null)" || {
@@ -755,7 +1072,15 @@ scan_unit_dir() {
     case ${file#"$dir"/} in typesuggest.service | */typesuggest.service | typesuggest.service.d/*) continue ;; esac
     status=0
     file_commands_need_program "$file" || status=$?
-    ((status == 1)) || return "$status"
+    case $status in
+      1) ;;
+      2)
+        # A finding about one unit's content can be overridden by the user; a read error cannot
+        $soft_flag || return 2
+        soft_findings+=("$file: $unit_check_why")
+        ;;
+      *) return "$status" ;;
+    esac
   done <"$scan_tmp/files"
   return 1
 }
@@ -787,9 +1112,18 @@ loaded_units_need_program() {
       unit_check_why="systemctl show reported $n of ${#batch[@]} units (truncated output)"
       return 2
     fi
-    status=0
-    effective_commands_need_program "$out" || status=$?
-    ((status == 1)) || return "$status"
+    while IFS= read -r -d '' block; do
+      status=0
+      effective_commands_need_program "$block" || status=$?
+      case $status in
+        1) ;;
+        2)
+          $soft_flag || return 2
+          soft_findings+=("${unit_name:-a loaded unit}: $unit_check_why")
+          ;;
+        *) return "$status" ;;
+      esac
+    done < <(awk -v RS= '{printf "%s\0", $0}' <<<"$out")
   done
   return 1
 }
@@ -806,7 +1140,12 @@ other_units_need_program() {
     scan_unit_dir "$dir" || status=$?
     ((status == 1)) || return "$status"
   done < <(printf '%s\n' "$dirs" | awk '!seen[$0]++')
-  loaded_units_need_program
+  status=0
+  loaded_units_need_program || status=$?
+  ((status == 1)) || return "$status"
+  # Everything was read; some units could not be resolved (their own content): 3
+  ((${#soft_findings[@]} == 0)) || return 3
+  return 1
 }
 
 # The program goes only if setup installed it (recorded, and still exactly that file),
@@ -817,9 +1156,23 @@ if [[ -e $target || -L $target ]]; then
   unit_program_check
   unit_check_status=$?
 fi
+# 3: nothing is known to need the program, but the commands of some other units could not be
+# fully resolved. Only then may the user, after naming those units and confirming, override.
+# A unit that is known to run the program, and typesuggest.service, are never overridden.
+if ((unit_check_status == 3)); then
+  printf '%sCannot rule out that these other units use %s:%s\n' "$red" "$target" "$reset"
+  printf '  %s\n' "${soft_findings[@]}"
+  if $remove_anyway && confirm "Have you checked the units above, and do you want to remove $target anyway?"; then
+    unit_check_status=1
+  fi
+fi
 case $unit_check_status in
   0)
     printf 'Keeping %s (a systemd user unit still runs it).\n' "$target"
+    ;;
+  3)
+    printf '%sKeeping %s. If you have checked those units and no longer need it, run this again with --remove-program-anyway (it asks first), or remove it yourself: rm %s%s\n' "$red" "$target" "$target" "$reset"
+    failures+=("check whether other units use $target")
     ;;
   2)
     printf '%sKeeping %s: cannot tell whether typesuggest.service still runs it (%s).%s\n' "$red" "$target" "$unit_check_why" "$reset"
